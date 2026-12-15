@@ -37,7 +37,12 @@ pub struct FakeDesktop {
     pub abort: Abort,
 }
 
-pub const SCREEN: Rect = Rect { x: 0.0, y: 0.0, w: 1280.0, h: 800.0 };
+pub const SCREEN: Rect = Rect {
+    x: 0.0,
+    y: 0.0,
+    w: 1280.0,
+    h: 800.0,
+};
 
 pub fn window(id: u64, pid: u32, app: &str, rect: Rect) -> Window {
     Window {
@@ -53,7 +58,14 @@ pub fn window(id: u64, pid: u32, app: &str, rect: Rect) -> Window {
 }
 
 pub fn element(id: &str, role: &'static str, name: &str, rect: Rect) -> Element {
-    Element { handle: Handle(id.into()), role, name: name.into(), enabled: true, rect, ..Default::default() }
+    Element {
+        handle: Handle(id.into()),
+        role,
+        name: name.into(),
+        enabled: true,
+        rect,
+        ..Default::default()
+    }
 }
 
 impl FakeDesktop {
@@ -65,7 +77,10 @@ impl FakeDesktop {
             // A JPEG comment: other bytes, same picture.
             jpeg.splice(2..2, [0xff, 0xfe, 0, 3, s.screen]);
         }
-        Frame { jpeg, size: FRAME_SIZE }
+        Frame {
+            jpeg,
+            size: FRAME_SIZE,
+        }
     }
 
     fn log(&self, what: String) {
@@ -78,7 +93,13 @@ impl Desktop for FakeDesktop {
         "fake"
     }
     fn displays(&mut self) -> Vec<DisplayInfo> {
-        vec![DisplayInfo { id: 0, width_pt: SCREEN.w, height_pt: SCREEN.h, scale: 1.0, origin: [0.0, 0.0] }]
+        vec![DisplayInfo {
+            id: 0,
+            width_pt: SCREEN.w,
+            height_pt: SCREEN.h,
+            scale: 1.0,
+            origin: [0.0, 0.0],
+        }]
     }
     fn windows(&mut self) -> Vec<Window> {
         self.state.borrow().windows.clone()
@@ -99,18 +120,38 @@ impl Desktop for FakeDesktop {
         Ok(self.frame(format!("display {display}")))
     }
     fn capture_windows(&mut self, windows: &[Window], _region: Rect) -> Result<Frame, String> {
-        Ok(self.frame(format!("windows {:?}", windows.iter().map(|w| w.id.0).collect::<Vec<_>>())))
+        Ok(self.frame(format!(
+            "windows {:?}",
+            windows.iter().map(|w| w.id.0).collect::<Vec<_>>()
+        )))
     }
     fn elements(&mut self, _window: &Window) -> Result<Vec<Element>, String> {
         Ok(self.state.borrow().elements.clone())
     }
     fn element_at(&mut self, _window: &Window, x: f64, y: f64) -> Result<Option<Element>, String> {
-        Ok(self.state.borrow().elements.iter().find(|e| e.rect.contains(x, y)).cloned())
+        Ok(self
+            .state
+            .borrow()
+            .elements
+            .iter()
+            .find(|e| e.rect.contains(x, y))
+            .cloned())
     }
     fn reread(&mut self, _window: &Window, handle: &Handle) -> Result<Option<Element>, String> {
-        Ok(self.state.borrow().elements.iter().find(|e| e.handle == *handle).cloned())
+        Ok(self
+            .state
+            .borrow()
+            .elements
+            .iter()
+            .find(|e| e.handle == *handle)
+            .cloned())
     }
-    fn act(&mut self, window: &Window, element: &Element, action: &ElementAction) -> Result<&'static str, String> {
+    fn act(
+        &mut self,
+        window: &Window,
+        element: &Element,
+        action: &ElementAction,
+    ) -> Result<&'static str, String> {
         let (what, how) = match action {
             ElementAction::Press => ("press".to_string(), "ax-press"),
             ElementAction::Focus => ("focus".to_string(), "ax-focus"),
@@ -122,8 +163,17 @@ impl Desktop for FakeDesktop {
     fn takes_shortcut(&mut self, keys: &[String]) -> bool {
         self.state.borrow().shortcuts.iter().any(|s| s == keys)
     }
-    fn press_in(&mut self, window: &Window, keys: &[String], times: u32) -> Result<&'static str, String> {
-        self.log(format!("keys {} x{times} in {}", keys.join("+"), window.app));
+    fn press_in(
+        &mut self,
+        window: &Window,
+        keys: &[String],
+        times: u32,
+    ) -> Result<&'static str, String> {
+        self.log(format!(
+            "keys {} x{times} in {}",
+            keys.join("+"),
+            window.app
+        ));
         Ok("window-keys")
     }
     fn type_in(&mut self, window: &Window, text: &str) -> Result<&'static str, String> {
@@ -161,7 +211,13 @@ impl Desktop for FakeDesktop {
         Ok(())
     }
     fn open(&mut self, name: &str, focus: bool) -> Result<Opened, String> {
-        let found = self.state.borrow().apps.iter().find(|(n, _)| n == name).map(|(_, id)| *id);
+        let found = self
+            .state
+            .borrow()
+            .apps
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, id)| *id);
         let window = Some(found.ok_or("open_not_found")?);
         self.log(format!("open {name}"));
         if focus {

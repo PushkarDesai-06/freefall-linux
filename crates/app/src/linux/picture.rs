@@ -40,7 +40,19 @@ impl Picture {
     }
 
     pub fn black(width: usize, height: usize) -> Picture {
-        Picture { width, height, rgb: vec![0; width * height * 3] }
+        Picture {
+            width,
+            height,
+            rgb: vec![0; width * height * 3],
+        }
+    }
+
+    pub fn plain(width: usize, height: usize, colour: [u8; 3]) -> Picture {
+        Picture {
+            width,
+            height,
+            rgb: colour.repeat(width * height),
+        }
     }
 
     pub fn from_memory(raw: Raw, bytes: &[u8]) -> Option<Picture> {
@@ -50,14 +62,22 @@ impl Picture {
         }
         let mut rgb = Vec::with_capacity(raw.width * raw.height * 3);
         for row in 0..raw.height {
-            let row = if raw.upside_down { raw.height - 1 - row } else { row };
+            let row = if raw.upside_down {
+                raw.height - 1 - row
+            } else {
+                row
+            };
             let line = &bytes[row * raw.stride..][..raw.width * 4];
             for pixel in line.as_chunks::<4>().0 {
                 let pixel = u32::from_le_bytes(*pixel);
                 rgb.extend(shift.map(|s| (pixel >> (s + bits - 8)) as u8));
             }
         }
-        Some(Picture { width: raw.width, height: raw.height, rgb })
+        Some(Picture {
+            width: raw.width,
+            height: raw.height,
+            rgb,
+        })
     }
 
     /// As the user sees a monitor that is mounted rotated or flipped.
@@ -115,7 +135,11 @@ impl Picture {
                 out.extend(sum.map(|s| ((s + count / 2) / count) as u8));
             }
         }
-        Picture { width, height, rgb: out }
+        Picture {
+            width,
+            height,
+            rgb: out,
+        }
     }
 
     pub fn paste(&mut self, other: &Picture, left: i64, top: i64) {
@@ -142,7 +166,9 @@ impl Picture {
         let mut jpeg = Vec::with_capacity(self.rgb.len() / 12);
         let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, QUALITY);
         encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_2);
-        encoder.encode(&self.rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb).map_err(|e| e.to_string())?;
+        encoder
+            .encode(&self.rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb)
+            .map_err(|e| e.to_string())?;
         Ok(Frame { jpeg, size: [w, h] })
     }
 }
@@ -150,13 +176,19 @@ impl Picture {
 /// The size a picture of this many pixels is sent at.
 pub fn sent_size(width: f64, height: f64) -> (usize, usize) {
     let shrink = (LONGEST_EDGE as f64 / width.max(height)).min(1.0);
-    (((width * shrink).round() as usize).max(1), ((height * shrink).round() as usize).max(1))
+    (
+        ((width * shrink).round() as usize).max(1),
+        ((height * shrink).round() as usize).max(1),
+    )
 }
 
 /// Several windows' pictures in their places, black between them. `parts`
 /// topmost first.
 pub fn compose(parts: &[(Rect, Picture)], region: Rect) -> Picture {
-    let density = parts.iter().map(|(r, p)| p.width as f64 / r.w).fold(1.0, f64::max);
+    let density = parts
+        .iter()
+        .map(|(r, p)| p.width as f64 / r.w)
+        .fold(1.0, f64::max);
     let (width, height) = sent_size(region.w * density, region.h * density);
     let scale = (width as f64 / region.w, height as f64 / region.h);
     let mut whole = Picture::black(width, height);
@@ -185,31 +217,89 @@ mod tests {
 
     #[test]
     fn reads_the_common_memory_formats() {
-        let raw = |format| Raw { format, width: 1, height: 1, stride: 4, upside_down: false };
-        let read = |format, pixel: u32| Picture::from_memory(raw(format), &pixel.to_le_bytes()).unwrap().rgb;
+        let raw = |format| Raw {
+            format,
+            width: 1,
+            height: 1,
+            stride: 4,
+            upside_down: false,
+        };
+        let read = |format, pixel: u32| {
+            Picture::from_memory(raw(format), &pixel.to_le_bytes())
+                .unwrap()
+                .rgb
+        };
         assert_eq!(read(Format::Xrgb8888, 0x00102030), [0x10, 0x20, 0x30]);
         assert_eq!(read(Format::Xbgr8888, 0x00302010), [0x10, 0x20, 0x30]);
-        assert_eq!(read(Format::Xrgb2101010, (1023 << 20) | (512 << 10)), [255, 128, 0]);
+        assert_eq!(
+            read(Format::Xrgb2101010, (1023 << 20) | (512 << 10)),
+            [255, 128, 0]
+        );
         assert!(Picture::from_memory(raw(Format::Nv12), &[0; 4]).is_none());
-        assert!(Picture::from_memory(Raw { height: 2, ..raw(Format::Xrgb8888) }, &[0; 4]).is_none());
+        assert!(
+            Picture::from_memory(
+                Raw {
+                    height: 2,
+                    ..raw(Format::Xrgb8888)
+                },
+                &[0; 4]
+            )
+            .is_none()
+        );
     }
 
     #[test]
     fn turns_rotated_monitors_upright() {
         let p = numbered(3, 2); // 0 1 2 / 3 4 5
-        assert_eq!(first_channel(&p.clone().upright(Transform::_90)), [3, 0, 4, 1, 5, 2]);
-        assert_eq!(first_channel(&p.clone().upright(Transform::_180)), [5, 4, 3, 2, 1, 0]);
-        assert_eq!(first_channel(&p.clone().upright(Transform::_270)), [2, 5, 1, 4, 0, 3]);
-        assert_eq!(first_channel(&p.clone().upright(Transform::Flipped)), [2, 1, 0, 5, 4, 3]);
+        assert_eq!(
+            first_channel(&p.clone().upright(Transform::_90)),
+            [3, 0, 4, 1, 5, 2]
+        );
+        assert_eq!(
+            first_channel(&p.clone().upright(Transform::_180)),
+            [5, 4, 3, 2, 1, 0]
+        );
+        assert_eq!(
+            first_channel(&p.clone().upright(Transform::_270)),
+            [2, 5, 1, 4, 0, 3]
+        );
+        assert_eq!(
+            first_channel(&p.clone().upright(Transform::Flipped)),
+            [2, 1, 0, 5, 4, 3]
+        );
     }
 
     #[test]
     fn scales_and_pastes_within_bounds() {
         assert_eq!(first_channel(&numbered(4, 2).scaled(2, 1)), [3, 5]);
         let mut p = Picture::black(3, 2);
-        p.paste(&Picture { width: 2, height: 2, rgb: vec![9; 12] }, -1, 1);
-        p.paste(&Picture { width: 2, height: 2, rgb: vec![7; 12] }, 2, -1);
-        p.paste(&Picture { width: 2, height: 2, rgb: vec![7; 12] }, 30, 0);
+        p.paste(
+            &Picture {
+                width: 2,
+                height: 2,
+                rgb: vec![9; 12],
+            },
+            -1,
+            1,
+        );
+        p.paste(
+            &Picture {
+                width: 2,
+                height: 2,
+                rgb: vec![7; 12],
+            },
+            2,
+            -1,
+        );
+        p.paste(
+            &Picture {
+                width: 2,
+                height: 2,
+                rgb: vec![7; 12],
+            },
+            30,
+            0,
+        );
         assert_eq!(first_channel(&p), [0, 0, 7, 9, 0, 0]);
         assert_eq!(sent_size(1920.0, 1080.0), (1280, 720));
         assert_eq!(sent_size(800.0, 600.0), (800, 600));
@@ -217,9 +307,21 @@ mod tests {
 
     #[test]
     fn windows_keep_their_places_and_the_rest_is_black() {
-        let rect = |x, w| Rect { x, y: 10.0, w, h: 2.0 };
-        let fill = |v, width| Picture { width, height: 2, rgb: vec![v; width * 6] };
-        let whole = compose(&[(rect(2.0, 2.0), fill(5, 2)), (rect(0.0, 3.0), fill(8, 3))], rect(0.0, 5.0));
+        let rect = |x, w| Rect {
+            x,
+            y: 10.0,
+            w,
+            h: 2.0,
+        };
+        let fill = |v, width| Picture {
+            width,
+            height: 2,
+            rgb: vec![v; width * 6],
+        };
+        let whole = compose(
+            &[(rect(2.0, 2.0), fill(5, 2)), (rect(0.0, 3.0), fill(8, 3))],
+            rect(0.0, 5.0),
+        );
         assert_eq!(first_channel(&whole)[..5], [8, 8, 5, 5, 0]);
         let frame = whole.into_frame().unwrap();
         assert_eq!((frame.size, &frame.jpeg[..2]), ([5, 2], &[0xff, 0xd8][..]));

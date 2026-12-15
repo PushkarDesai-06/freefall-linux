@@ -32,7 +32,10 @@ impl Watcher {
     /// and only Esc twice means anything.
     pub fn observe(&mut self, event: UserEvent, t: f64, driving: bool) -> Decision {
         if event == UserEvent::Escape {
-            if self.last_escape.is_some_and(|last| (0.0..=ESCAPE_WINDOW_S).contains(&(t - last))) {
+            if self
+                .last_escape
+                .is_some_and(|last| (0.0..=ESCAPE_WINDOW_S).contains(&(t - last)))
+            {
                 self.last_escape = None;
                 return Decision::StopEverything;
             }
@@ -49,7 +52,11 @@ impl Watcher {
         // One bump of the desk is not a takeover.
         self.moves.retain(|m| t - m <= MOVE_WINDOW_S);
         self.moves.push(t);
-        if self.moves.len() >= MOVES_TO_TAKE_OVER { Decision::TakeOver } else { Decision::Ignore }
+        if self.moves.len() >= MOVES_TO_TAKE_OVER {
+            Decision::TakeOver
+        } else {
+            Decision::Ignore
+        }
     }
 }
 
@@ -66,7 +73,11 @@ mod tests {
         assert_eq!(w.observe(UserEvent::Escape, 2.2, false), StopEverything);
         assert_eq!(w.observe(UserEvent::Escape, 2.3, false), Ignore);
         assert_eq!(w.observe(UserEvent::Key, 2.4, false), Ignore);
-        assert_eq!(w.observe(UserEvent::Escape, 2.5, false), Ignore, "another key in between");
+        assert_eq!(
+            w.observe(UserEvent::Escape, 2.5, false),
+            Ignore,
+            "another key in between"
+        );
     }
 
     #[test]

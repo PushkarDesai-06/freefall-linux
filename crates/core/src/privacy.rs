@@ -20,15 +20,22 @@ impl Scope {
     }
 
     pub fn allows(&self, window: &Window) -> bool {
-        self.app().is_none_or(|(process, _)| window.process == process)
+        self.app()
+            .is_none_or(|(process, _)| window.process == process)
     }
 }
 
 /// The app's windows that go into one frame: the one being worked in and the
 /// others next to it on the same workspace.
-pub fn app_windows(windows: &[Window], process: Process, aim: Option<WindowId>) -> Option<(Vec<Window>, Rect)> {
-    let mine: Vec<&Window> =
-        windows.iter().filter(|w| w.process == process && w.rect.w >= 1.0 && w.rect.h >= 1.0).collect();
+pub fn app_windows(
+    windows: &[Window],
+    process: Process,
+    aim: Option<WindowId>,
+) -> Option<(Vec<Window>, Rect)> {
+    let mine: Vec<&Window> = windows
+        .iter()
+        .filter(|w| w.process == process && w.rect.w >= 1.0 && w.rect.h >= 1.0)
+        .collect();
     let main = mine
         .iter()
         .find(|w| Some(w.id) == aim)
@@ -44,8 +51,10 @@ pub fn app_windows(windows: &[Window], process: Process, aim: Option<WindowId>) 
 }
 
 pub const MAX_ELEMENTS: usize = 150;
-const CONTROLS: [&str; 11] =
-    ["button", "field", "link", "tab", "menuitem", "cell", "row", "checkbox", "radio", "combobox", "slider"];
+const CONTROLS: [&str; 11] = [
+    "button", "field", "link", "tab", "menuitem", "cell", "row", "checkbox", "radio", "combobox",
+    "slider",
+];
 
 /// The numbered elements of one window, as the model was shown them.
 #[derive(Debug, Clone, PartialEq)]
@@ -70,7 +79,12 @@ pub fn number_elements(elements: &[Element], map: &Mapping) -> (Vec<(AxElement, 
             };
             let rect @ [x, y, w, h] = map.to_pixels(e.rect);
             let (cx, cy) = (x + w / 2, y + h / 2);
-            let inside = w > 0 && h > 0 && cx >= 0 && cy >= 0 && cx < map.size[0] as i64 && cy < map.size[1] as i64;
+            let inside = w > 0
+                && h > 0
+                && cx >= 0
+                && cy >= 0
+                && cx < map.size[0] as i64
+                && cy < map.size[1] as i64;
             inside.then_some((group, rect, e))
         })
         .collect();
@@ -104,8 +118,14 @@ pub fn number_elements(elements: &[Element], map: &Mapping) -> (Vec<(AxElement, 
 mod tests {
     use super::*;
 
-    const APP: Process = Process { pid: 42, started: 1000 };
-    const REUSED: Process = Process { pid: 42, started: 2000 };
+    const APP: Process = Process {
+        pid: 42,
+        started: 1000,
+    };
+    const REUSED: Process = Process {
+        pid: 42,
+        started: 2000,
+    };
 
     fn window(id: u64, process: Process, rect: [f64; 4], workspace: i64) -> Window {
         let [x, y, w, h] = rect;
@@ -129,11 +149,33 @@ mod tests {
             window(3, APP, [600.0, 120.0, 100.0, 100.0], 1),
             window(4, APP, [0.0, 0.0, 900.0, 900.0], 2),
         ];
-        let ids = |aim| app_windows(&windows, APP, aim).unwrap().0.iter().map(|w| w.id.0).collect::<Vec<_>>();
+        let ids = |aim| {
+            app_windows(&windows, APP, aim)
+                .unwrap()
+                .0
+                .iter()
+                .map(|w| w.id.0)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(ids(None), [2, 3]);
-        assert_eq!(ids(Some(WindowId(4))), [4], "a hidden window is captured on its own");
-        assert_eq!(app_windows(&windows, APP, None).unwrap().1, Rect { x: 100.0, y: 100.0, w: 600.0, h: 300.0 });
-        assert!(app_windows(&windows[..1], APP, None).is_none(), "a reused pid is another program");
+        assert_eq!(
+            ids(Some(WindowId(4))),
+            [4],
+            "a hidden window is captured on its own"
+        );
+        assert_eq!(
+            app_windows(&windows, APP, None).unwrap().1,
+            Rect {
+                x: 100.0,
+                y: 100.0,
+                w: 600.0,
+                h: 300.0
+            }
+        );
+        assert!(
+            app_windows(&windows[..1], APP, None).is_none(),
+            "a reused pid is another program"
+        );
     }
 
     #[test]
@@ -142,7 +184,12 @@ mod tests {
             role,
             name: name.into(),
             enabled: true,
-            rect: Rect { x, y, w: 20.0, h: 10.0 },
+            rect: Rect {
+                x,
+                y,
+                w: 20.0,
+                h: 10.0,
+            },
             ..Default::default()
         };
         let mut later = el("button", "Later", 0.0, 0.0);
@@ -159,10 +206,25 @@ mod tests {
             el("button", "Gone", 5000.0, 10.0),
             el("group", "Box", 10.0, 10.0),
         ];
-        let map = Mapping { region: Rect { x: 0.0, y: 0.0, w: 200.0, h: 100.0 }, size: [400, 200], windows: None };
+        let map = Mapping {
+            region: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 200.0,
+                h: 100.0,
+            },
+            size: [400, 200],
+            windows: None,
+        };
         let (rows, truncated) = number_elements(&elements, &map);
-        let names: Vec<_> = rows.iter().map(|(r, _)| (r.n.unwrap(), r.title.as_deref().unwrap())).collect();
-        assert_eq!(names, [(1, "User"), (2, "Sign in"), (3, "Later"), (4, "Welcome")]);
+        let names: Vec<_> = rows
+            .iter()
+            .map(|(r, _)| (r.n.unwrap(), r.title.as_deref().unwrap()))
+            .collect();
+        assert_eq!(
+            names,
+            [(1, "User"), (2, "Sign in"), (3, "Later"), (4, "Welcome")]
+        );
         assert_eq!((rows[0].0.x, rows[0].0.y, rows[0].0.w), (20, 40, 40));
         assert!(!truncated);
         assert!(number_elements(&vec![elements[3].clone(); 200], &map).1);

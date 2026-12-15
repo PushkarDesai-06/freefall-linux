@@ -19,6 +19,9 @@ mod tests {
     #[test]
     fn matches_the_brains_struct_layout() {
         // struct.pack(">BdI", 1, 0.5, 17) in Python
-        assert_eq!(&encode(0.5, 17, b"jpeg")[..13], &[1, 0x3f, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 17]);
+        assert_eq!(
+            &encode(0.5, 17, b"jpeg")[..13],
+            &[1, 0x3f, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 17]
+        );
     }
 }

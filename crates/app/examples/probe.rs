@@ -13,14 +13,28 @@ fn main() -> Result<(), String> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut d = Linux::connect(Abort::default())?;
     let windows = d.windows();
-    let find = |title: &str| windows.iter().find(|w| w.title == title).cloned().ok_or(format!("no window {title}"));
+    let find = |title: &str| {
+        windows
+            .iter()
+            .find(|w| w.title == title)
+            .cloned()
+            .ok_or(format!("no window {title}"))
+    };
     let started = Instant::now();
     match args.as_slice() {
         ["windows"] => {
             for w in &windows {
-                println!("{:?} {:?} pid {} {:?} visible {}", w.app, w.title, w.process.pid, w.rect, w.visible);
+                println!(
+                    "{:?} {:?} pid {} {:?} visible {}",
+                    w.app, w.title, w.process.pid, w.rect, w.visible
+                );
             }
-            println!("active {:?} pointer {:?} displays {:?}", d.active(), d.pointer(), d.displays());
+            println!(
+                "active {:?} pointer {:?} displays {:?}",
+                d.active(),
+                d.pointer(),
+                d.displays()
+            );
         }
         ["shot", file] => {
             let display = d.displays()[0].id;
@@ -37,13 +51,23 @@ fn main() -> Result<(), String> {
         ["elements", title] => {
             let w = find(title)?;
             for e in d.elements(&w)? {
-                let r = Rect { x: e.rect.x - w.rect.x, y: e.rect.y - w.rect.y, ..e.rect };
-                println!("{:9} {:?} {:?} value {:?} on {} secret {} at {r:?}", e.role, e.name, e.description, e.value, e.enabled, e.secret);
+                let r = Rect {
+                    x: e.rect.x - w.rect.x,
+                    y: e.rect.y - w.rect.y,
+                    ..e.rect
+                };
+                println!(
+                    "{:9} {:?} {:?} value {:?} on {} secret {} at {r:?}",
+                    e.role, e.name, e.description, e.value, e.enabled, e.secret
+                );
             }
         }
         ["press" | "focus" | "insert", title, name, rest @ ..] => {
             let w = find(title)?;
-            let e = d.elements(&w)?.into_iter().find(|e| e.name == *name || e.description == *name || e.role == *name);
+            let e = d
+                .elements(&w)?
+                .into_iter()
+                .find(|e| e.name == *name || e.description == *name || e.role == *name);
             let action = match args[0] {
                 "press" => ElementAction::Press,
                 "focus" => ElementAction::Focus,
@@ -64,14 +88,32 @@ fn main() -> Result<(), String> {
         ["open" | "launch", name] => println!("{:?}", d.open(name, args[0] == "open")),
         ["drive", lines @ ..] => {
             let display = d.displays()[0].clone();
-            let region = Rect { x: display.origin[0], y: display.origin[1], w: display.width_pt, h: display.height_pt };
-            let map = Mapping { region, size: [region.w as u32, region.h as u32], windows: None };
+            let region = Rect {
+                x: display.origin[0],
+                y: display.origin[1],
+                w: display.width_pt,
+                h: display.height_pt,
+            };
+            let map = Mapping {
+                region,
+                size: [region.w as u32, region.h as u32],
+                windows: None,
+            };
             for line in lines {
-                println!("{line}: {:?} held {:?}", d.post(&plan(&parse(line)?, &map)?), d.held());
+                println!(
+                    "{line}: {:?} held {:?}",
+                    d.post(&plan(&parse(line)?, &map)?),
+                    d.held()
+                );
             }
             println!("pointer {:?} released {:?}", d.pointer(), d.release_all());
         }
-        _ => return Err("probe windows|shot|elements|press|focus|insert|at|type|keys|open|launch|drive".into()),
+        _ => {
+            return Err(
+                "probe windows|shot|elements|press|focus|insert|at|type|keys|open|launch|drive"
+                    .into(),
+            );
+        }
     }
     eprintln!("took {:?}", started.elapsed());
     Ok(())

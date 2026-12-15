@@ -3,7 +3,8 @@
 //! Esc and then forgotten, never stored, logged or sent.
 //!
 //! Freefall's own virtual pointer and keyboard live inside the compositor, so
-//! they never show up here and everything seen is the user's.
+//! they never show up here and everything seen is the user's. The devices are
+//! open only while a task runs.
 
 use std::fs::File;
 use std::io::Read;
@@ -11,22 +12,20 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use freefall_core::abort::{Abort, StopReason};
 use freefall_core::takeover::{Decision, UserEvent, Watcher};
 
-const IDLE: u8 = 0;
-const WORKING: u8 = 1;
-const DRIVING: u8 = 2;
-
-#[derive(Clone)]
 pub struct Monitor {
-    phase: Arc<AtomicU8>,
-    keyboards: Arc<AtomicUsize>,
     quit: Arc<AtomicBool>,
+    driving: Arc<AtomicBool>,
+    keyboards: usize,
 }
+
+/// The hand that pressed Enter or "Allow" may still be moving the mouse.
+const HAND_OFF: Duration = Duration::from_millis(700);
 
 const EVENT_BYTES: usize = std::mem::size_of::<libc::input_event>();
 const EV_KEY: u16 = 1;
@@ -69,8 +68,17 @@ fn device_paths() -> Vec<PathBuf> {
     if let Some(list) = std::env::var_os("FREEFALL_INPUT_DEVICES") {
         return std::env::split_paths(&list).collect();
     }
-    let entries = std::fs::read_dir("/dev/input").into_iter().flatten().flatten();
-    entries.map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("event"))).collect()
+    let entries = std::fs::read_dir("/dev/input")
+        .into_iter()
+        .flatten()
+        .flatten();
+    entries
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("event"))
+        })
+        .collect()
 }
 
 fn rescan(devices: &mut Vec<Device>) {
@@ -78,78 +86,91 @@ fn rescan(devices: &mut Vec<Device>) {
         if devices.iter().any(|d| d.path == path) {
             continue;
         }
-        let open = File::options().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(&path);
+        let open = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(&path);
         if let Ok(file) = open {
-            let keyboard = std::env::var_os("FREEFALL_INPUT_DEVICES").is_some() || is_keyboard(&file);
-            devices.push(Device { path, file, keyboard });
+            let keyboard =
+                std::env::var_os("FREEFALL_INPUT_DEVICES").is_some() || is_keyboard(&file);
+            devices.push(Device {
+                path,
+                file,
+                keyboard,
+            });
         }
     }
 }
 
 impl Monitor {
-    pub fn start(abort: Abort) -> Monitor {
-        let monitor = Monitor {
-            phase: Arc::new(AtomicU8::new(IDLE)),
-            keyboards: Arc::new(AtomicUsize::new(0)),
-            quit: Arc::new(AtomicBool::new(false)),
-        };
+    /// `driving`: any input from the user stops the task, not just Esc twice.
+    pub fn watch(abort: Abort, driving: bool) -> Monitor {
         let mut devices = Vec::new();
         rescan(&mut devices);
-        monitor.count(&devices);
-        let shared = monitor.clone();
+        let keyboards = devices.iter().filter(|d| d.keyboard).count();
+        let quit = Arc::new(AtomicBool::new(false));
+        let driving = Arc::new(AtomicBool::new(driving));
+        let (stop, drives) = (quit.clone(), driving.clone());
         std::thread::Builder::new()
             .name("input-monitor".into())
-            .spawn(move || shared.run(devices, abort))
+            .spawn(move || run(devices, abort, drives, stop))
             .expect("start a thread");
-        monitor
+        Monitor {
+            quit,
+            driving,
+            keyboards,
+        }
     }
 
-    fn count(&self, devices: &[Device]) {
-        self.keyboards.store(devices.iter().filter(|d| d.keyboard).count(), Ordering::SeqCst);
+    /// Off while a question waits: the user needs the mouse to answer it.
+    pub fn set_driving(&self, on: bool) {
+        self.driving.store(on, Ordering::SeqCst);
     }
 
     /// Can Esc twice be seen? Without it the agent may not act.
     pub fn works(&self) -> bool {
-        self.keyboards.load(Ordering::SeqCst) > 0
+        self.keyboards > 0
     }
+}
 
-    pub fn idle(&self) {
-        self.phase.store(IDLE, Ordering::SeqCst);
-    }
-
-    pub fn working(&self, driving: bool) {
-        self.phase.store(if driving { DRIVING } else { WORKING }, Ordering::SeqCst);
-    }
-
-    pub fn stop(&self) {
+impl Drop for Monitor {
+    fn drop(&mut self) {
         self.quit.store(true, Ordering::SeqCst);
     }
+}
 
-    fn run(&self, mut devices: Vec<Device>, abort: Abort) {
-        let started = Instant::now();
-        let mut scanned = Instant::now();
-        let mut watcher = Watcher::default();
-        while !self.quit.load(Ordering::SeqCst) {
-            if scanned.elapsed() > Duration::from_secs(2) {
-                rescan(&mut devices);
-                self.count(&devices);
-                scanned = Instant::now();
-            }
-            let poll = |d: &Device| libc::pollfd { fd: d.file.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            let mut polls: Vec<_> = devices.iter().map(poll).collect();
-            unsafe { libc::poll(polls.as_mut_ptr(), polls.len() as libc::nfds_t, 1000) };
-            let ready: Vec<bool> = polls.iter().map(|p| p.revents != 0).collect();
-            let mut ready = ready.into_iter();
-            let mut events = Vec::new();
-            devices.retain_mut(|d| !ready.next().unwrap_or(false) || read_events(&mut d.file, &mut events));
-            let t = started.elapsed().as_secs_f64();
-            let phase = self.phase.load(Ordering::SeqCst);
-            for event in events {
-                match watcher.observe(event, t, phase == DRIVING) {
-                    Decision::StopEverything if phase != IDLE => abort.trip(StopReason::Escape),
-                    Decision::TakeOver => abort.trip(StopReason::UserInput),
-                    _ => {}
-                }
+fn run(mut devices: Vec<Device>, abort: Abort, drives: Arc<AtomicBool>, quit: Arc<AtomicBool>) {
+    let started = Instant::now();
+    let mut driving_since = None;
+    let mut scanned = Instant::now();
+    let mut watcher = Watcher::default();
+    while !quit.load(Ordering::SeqCst) {
+        if scanned.elapsed() > Duration::from_secs(2) {
+            rescan(&mut devices);
+            scanned = Instant::now();
+        }
+        let poll = |d: &Device| libc::pollfd {
+            fd: d.file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let mut polls: Vec<_> = devices.iter().map(poll).collect();
+        unsafe { libc::poll(polls.as_mut_ptr(), polls.len() as libc::nfds_t, 200) };
+        let mut ready = polls.iter().map(|p| p.revents != 0);
+        let mut events = Vec::new();
+        devices.retain_mut(|d| {
+            !ready.next().unwrap_or(false) || read_events(&mut d.file, &mut events)
+        });
+        let t = started.elapsed().as_secs_f64();
+        driving_since = drives
+            .load(Ordering::SeqCst)
+            .then(|| driving_since.unwrap_or_else(Instant::now));
+        let driving = driving_since.is_some_and(|since| since.elapsed() > HAND_OFF);
+        for event in events {
+            match watcher.observe(event, t, driving) {
+                Decision::StopEverything => abort.trip(StopReason::Escape),
+                Decision::TakeOver => abort.trip(StopReason::UserInput),
+                Decision::Ignore => {}
             }
         }
     }
@@ -162,7 +183,7 @@ fn read_events(file: &mut File, out: &mut Vec<UserEvent>) -> bool {
         match file.read(&mut buffer) {
             Ok(0) => return false,
             Ok(n) => {
-                for event in buffer[..n].chunks_exact(EVENT_BYTES) {
+                for event in buffer[..n].as_chunks::<EVENT_BYTES>().0 {
                     let tail = &event[EVENT_BYTES - 8..];
                     let kind = u16::from_ne_bytes([tail[0], tail[1]]);
                     let code = u16::from_ne_bytes([tail[2], tail[3]]);

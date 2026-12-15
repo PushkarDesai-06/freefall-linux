@@ -2,6 +2,7 @@
 //! and keyboard that Drive mode uses.
 
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
@@ -9,6 +10,7 @@ use freefall_core::abort::Abort;
 use freefall_core::desktop::Rect;
 use freefall_core::lines::Button;
 use freefall_core::plan::InputEvent;
+use wayland_client::backend::WaylandError;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_buffer::{self, WlBuffer},
@@ -22,18 +24,22 @@ use wayland_client::protocol::{
 };
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols_hyprland::toplevel_export::v1::client::{
-    hyprland_toplevel_export_frame_v1::{self as window_frame, HyprlandToplevelExportFrameV1 as WindowFrame},
+    hyprland_toplevel_export_frame_v1::{
+        self as window_frame, HyprlandToplevelExportFrameV1 as WindowFrame,
+    },
     hyprland_toplevel_export_manager_v1::HyprlandToplevelExportManagerV1 as WindowCapture,
 };
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
-    zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1, zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
+    zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
+    zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
 };
 use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1::{self as screen_frame, ZwlrScreencopyFrameV1 as ScreenFrame},
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1 as ScreenCapture,
 };
 use wayland_protocols_wlr::virtual_pointer::v1::client::{
-    zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1, zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
+    zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1,
+    zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
 };
 
 use super::keys;
@@ -63,6 +69,10 @@ struct State {
     shot: Shot,
     keymap: Option<String>,
     keyboard: Option<WlKeyboard>,
+}
+
+fn broken(error: impl std::fmt::Display) -> String {
+    format!("the Wayland connection broke: {error}")
 }
 
 pub struct Wayland {
@@ -109,7 +119,14 @@ impl Memory {
                 return Err(fail("ftruncate"));
             }
             let access = libc::PROT_READ | libc::PROT_WRITE;
-            let address = libc::mmap(std::ptr::null_mut(), size, access, libc::MAP_SHARED, fd.as_raw_fd(), 0);
+            let address = libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                access,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            );
             if address == libc::MAP_FAILED {
                 return Err(fail("mmap"));
             }
@@ -122,7 +139,13 @@ impl Memory {
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.address.cast(), bytes.len().min(self.size)) }
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                self.address.cast(),
+                bytes.len().min(self.size),
+            )
+        }
     }
 }
 
@@ -139,18 +162,31 @@ enum Request<'a> {
 
 impl Wayland {
     pub fn connect() -> Result<Wayland, String> {
-        let connection = Connection::connect_to_env().map_err(|e| format!("cannot reach the Wayland display: {e}"))?;
-        let (globals, mut queue) = registry_queue_init::<State>(&connection).map_err(|e| e.to_string())?;
+        let connection = Connection::connect_to_env()
+            .map_err(|e| format!("cannot reach the Wayland display: {e}"))?;
+        let (globals, mut queue) =
+            registry_queue_init::<State>(&connection).map_err(|e| e.to_string())?;
         let handle = queue.handle();
         let missing = |what: &'static str| move |_| format!("this Wayland session has no {what}");
-        let shm = globals.bind(&handle, 1..=1, ()).map_err(missing("shared memory"))?;
+        let shm = globals
+            .bind(&handle, 1..=1, ())
+            .map_err(missing("shared memory"))?;
         let seat = globals.bind(&handle, 1..=7, ()).map_err(missing("seat"))?;
-        let screens = globals.bind(&handle, 3..=3, ()).map_err(missing("screen capture (wlr-screencopy)"))?;
+        let screens = globals
+            .bind(&handle, 3..=3, ())
+            .map_err(missing("screen capture (wlr-screencopy)"))?;
         let mut state = State::default();
         for global in globals.contents().clone_list() {
             if global.interface == "wl_output" {
-                let output = globals.registry().bind(global.name, global.version.min(4), &handle, global.name);
-                state.outputs.insert(global.name, (output, OutputInfo::default()));
+                let output = globals.registry().bind(
+                    global.name,
+                    global.version.min(4),
+                    &handle,
+                    global.name,
+                );
+                state
+                    .outputs
+                    .insert(global.name, (output, OutputInfo::default()));
             }
         }
         let mut wayland = Wayland {
@@ -201,19 +237,35 @@ impl Wayland {
     fn wait(&mut self, limit: Duration, done: impl Fn(&State) -> bool) -> Result<bool, String> {
         let end = Instant::now() + limit;
         loop {
-            self.queue.dispatch_pending(&mut self.state).map_err(|e| format!("the Wayland connection broke: {e}"))?;
+            self.queue
+                .dispatch_pending(&mut self.state)
+                .map_err(broken)?;
             if done(&self.state) {
                 return Ok(true);
             }
-            self.connection.flush().map_err(|e| format!("the Wayland connection broke: {e}"))?;
-            let Some(guard) = self.queue.prepare_read() else { continue };
+            match self.connection.flush() {
+                Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => {}
+                flushed => flushed.map_err(broken)?,
+            }
+            let Some(guard) = self.queue.prepare_read() else {
+                continue;
+            };
             let left = end.saturating_duration_since(Instant::now());
-            let mut poll = libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let mut poll = libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
             if unsafe { libc::poll(&mut poll, 1, left.as_millis() as i32) } > 0 {
-                guard.read().map_err(|e| format!("the Wayland connection broke: {e}"))?;
+                match guard.read() {
+                    Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => {}
+                    read => drop(read.map_err(broken)?),
+                }
             } else if left.is_zero() {
                 drop(guard);
-                self.queue.dispatch_pending(&mut self.state).map_err(|e| e.to_string())?;
+                self.queue
+                    .dispatch_pending(&mut self.state)
+                    .map_err(|e| e.to_string())?;
                 return Ok(done(&self.state));
             }
         }
@@ -223,7 +275,11 @@ impl Wayland {
 
     pub fn capture_screen(&mut self, monitor: &str) -> Result<Picture, String> {
         self.pump()?;
-        let found = self.state.outputs.values().find(|(_, info)| info.name == monitor);
+        let found = self
+            .state
+            .outputs
+            .values()
+            .find(|(_, info)| info.name == monitor);
         let (output, info) = found.ok_or("that monitor is gone")?;
         let transform = info.transform.unwrap_or(Transform::Normal);
         self.state.shot = Shot::default();
@@ -235,7 +291,10 @@ impl Wayland {
 
     /// One window's own pixels, even when something covers it.
     pub fn capture_window(&mut self, address: u64) -> Result<Picture, String> {
-        let windows = self.windows.as_ref().ok_or("this Hyprland cannot capture single windows")?;
+        let windows = self
+            .windows
+            .as_ref()
+            .ok_or("this Hyprland cannot capture single windows")?;
         self.state.shot = Shot::default();
         let frame = windows.capture_toplevel(0, address as u32, &self.handle, ());
         let picture = self.take(Request::Window(&frame));
@@ -244,12 +303,20 @@ impl Wayland {
     }
 
     fn take(&mut self, request: Request) -> Result<Picture, String> {
-        let ready = self.wait(CAPTURE_TIMEOUT, |s| s.shot.offered || s.shot.outcome.is_some())?;
-        let raw = self.state.shot.raw.filter(|_| ready && self.state.shot.outcome.is_none());
+        let ready = self.wait(CAPTURE_TIMEOUT, |s| {
+            s.shot.offered || s.shot.outcome.is_some()
+        })?;
+        let raw = self
+            .state
+            .shot
+            .raw
+            .filter(|_| ready && self.state.shot.outcome.is_none());
         let raw = raw.ok_or("the screen could not be captured")?;
         let size = raw.stride * raw.height;
         let memory = Memory::new(size)?;
-        let pool = self.shm.create_pool(memory.fd.as_fd(), size as i32, &self.handle, ());
+        let pool = self
+            .shm
+            .create_pool(memory.fd.as_fd(), size as i32, &self.handle, ());
         let (w, h, stride) = (raw.width as i32, raw.height as i32, raw.stride as i32);
         let buffer = pool.create_buffer(0, w, h, stride, raw.format, &self.handle, ());
         match request {
@@ -263,7 +330,10 @@ impl Wayland {
         if self.state.shot.outcome != Some(true) {
             return Err("the screen could not be captured".into());
         }
-        let raw = Raw { upside_down: self.state.shot.upside_down, ..raw };
+        let raw = Raw {
+            upside_down: self.state.shot.upside_down,
+            ..raw
+        };
         Picture::from_memory(raw, memory.bytes()).ok_or_else(|| "unreadable screen memory".into())
     }
 
@@ -274,12 +344,20 @@ impl Wayland {
     }
 
     pub fn held(&self) -> Vec<String> {
-        let buttons = self.held_buttons.iter().map(|b| format!("mouse {}", b.name()));
+        let buttons = self
+            .held_buttons
+            .iter()
+            .map(|b| format!("mouse {}", b.name()));
         self.held_keys.iter().cloned().chain(buttons).collect()
     }
 
     /// Post events. `monitors`: names and places, to aim the pointer.
-    pub fn post(&mut self, events: &[InputEvent], monitors: &[(String, Rect)], abort: &Abort) -> Result<(), String> {
+    pub fn post(
+        &mut self,
+        events: &[InputEvent],
+        monitors: &[(String, Rect)],
+        abort: &Abort,
+    ) -> Result<(), String> {
         for event in events {
             abort.check()?;
             match event {
@@ -304,8 +382,16 @@ impl Wayland {
         if let Some(pointer) = self.pointer.get(monitor) {
             return Ok(pointer.clone());
         }
-        let manager = self.pointers.as_ref().ok_or("input_failed: no virtual pointer")?;
-        let output = self.state.outputs.values().find(|(_, info)| info.name == monitor).map(|(output, _)| output);
+        let manager = self
+            .pointers
+            .as_ref()
+            .ok_or("input_failed: no virtual pointer")?;
+        let output = self
+            .state
+            .outputs
+            .values()
+            .find(|(_, info)| info.name == monitor)
+            .map(|(output, _)| output);
         let seat = Some(&self.seat);
         let pointer = manager.create_virtual_pointer_with_output(seat, output, &self.handle, ());
         self.pointer.insert(monitor.to_string(), pointer.clone());
@@ -315,13 +401,22 @@ impl Wayland {
     fn last_pointer(&mut self) -> Result<ZwlrVirtualPointerV1, String> {
         let monitor = match &self.last_monitor {
             Some(name) => name.clone(),
-            None => self.state.outputs.values().next().map(|(_, i)| i.name.clone()).ok_or("input_failed: no monitor")?,
+            None => self
+                .state
+                .outputs
+                .values()
+                .next()
+                .map(|(_, i)| i.name.clone())
+                .ok_or("input_failed: no monitor")?,
         };
         self.pointer_on(&monitor)
     }
 
     fn move_to(&mut self, x: f64, y: f64, monitors: &[(String, Rect)]) -> Result<(), String> {
-        let (name, r) = monitors.iter().find(|(_, r)| r.contains(x, y)).ok_or("input_failed: off the screen")?;
+        let (name, r) = monitors
+            .iter()
+            .find(|(_, r)| r.contains(x, y))
+            .ok_or("input_failed: off the screen")?;
         let pointer = self.pointer_on(name)?;
         self.last_monitor = Some(name.clone());
         // Sixteenths of a point keep clicks exact on scaled monitors.
@@ -338,7 +433,11 @@ impl Wayland {
             Button::Middle => 0x112,
         };
         let pointer = self.last_pointer()?;
-        let state = if down { ButtonState::Pressed } else { ButtonState::Released };
+        let state = if down {
+            ButtonState::Pressed
+        } else {
+            ButtonState::Released
+        };
         pointer.button(self.time(), code, state);
         pointer.frame();
         self.held_buttons.retain(|b| *b != button);
@@ -354,7 +453,9 @@ impl Wayland {
             if amount == 0 {
                 continue;
             }
-            let notches = (amount.abs() as f64 / NOTCH_POINTS).round().clamp(1.0, 60.0) as u32;
+            let notches = (amount.abs() as f64 / NOTCH_POINTS)
+                .round()
+                .clamp(1.0, 60.0) as u32;
             let sign = amount.signum() as i32;
             for _ in 0..notches {
                 pointer.axis_source(AxisSource::Wheel);
@@ -377,7 +478,10 @@ impl Wayland {
         let device = match self.keyboard.take() {
             Some(k) => k.device,
             None => {
-                let manager = self.keyboards.as_ref().ok_or("input_failed: no virtual keyboard")?;
+                let manager = self
+                    .keyboards
+                    .as_ref()
+                    .ok_or("input_failed: no virtual keyboard")?;
                 manager.create_virtual_keyboard(&self.seat, &self.handle, ())
             }
         };
@@ -392,7 +496,10 @@ impl Wayland {
     }
 
     fn mask(&self) -> u32 {
-        self.held_keys.iter().filter_map(|k| keys::modifier(k)).fold(0, |a, b| a | b)
+        self.held_keys
+            .iter()
+            .filter_map(|k| keys::modifier(k))
+            .fold(0, |a, b| a | b)
     }
 
     fn tap(&mut self, code: u32, down: bool) {
@@ -410,7 +517,11 @@ impl Wayland {
 
     fn key(&mut self, key: &str, down: bool) -> Result<(), String> {
         let code = keys::evdev(key).ok_or("input_failed: unknown key")?;
-        let extra = self.keyboard.as_ref().map(|k| k.extra.clone()).unwrap_or_default();
+        let extra = self
+            .keyboard
+            .as_ref()
+            .map(|k| k.extra.clone())
+            .unwrap_or_default();
         self.load_keymap(extra)?;
         self.held_keys.retain(|k| k != key);
         if down {
@@ -490,7 +601,8 @@ impl Drop for Wayland {
 
 /// XKB codes of keys no desktop uses, lent to characters the US layout lacks.
 const SPARE_KEYS: [u32; 24] = [
-    191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 183, 184, 185, 186, 187, 188, 189, 190, 120, 93, 97, 100,
+    191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 183, 184, 185, 186, 187, 188, 189,
+    190, 120, 93, 97, 100,
 ];
 
 fn keymap_text(extra: &[char]) -> String {
@@ -498,7 +610,10 @@ fn keymap_text(extra: &[char]) -> String {
     let mut symbols = String::new();
     for (code, c) in SPARE_KEYS.iter().zip(extra) {
         codes.push_str(&format!("override <FF{code}> = {code};\n"));
-        symbols.push_str(&format!("override key <FF{code}> {{ type=\"ONE_LEVEL\", [ U{:04X} ] }};\n", *c as u32));
+        symbols.push_str(&format!(
+            "override key <FF{code}> {{ type=\"ONE_LEVEL\", [ U{:04X} ] }};\n",
+            *c as u32
+        ));
     }
     format!(
         "xkb_keymap {{\n\
@@ -522,7 +637,11 @@ impl Dispatch<WlRegistry, GlobalListContents> for State {
         handle: &QueueHandle<State>,
     ) {
         match event {
-            wl_registry::Event::Global { name, interface, version } if interface == "wl_output" => {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } if interface == "wl_output" => {
                 let output = registry.bind(name, version.min(4), handle, name);
                 state.outputs.insert(name, (output, OutputInfo::default()));
             }
@@ -543,10 +662,15 @@ impl Dispatch<WlOutput, u32> for State {
         _: &Connection,
         _: &QueueHandle<State>,
     ) {
-        let Some((_, info)) = state.outputs.get_mut(name) else { return };
+        let Some((_, info)) = state.outputs.get_mut(name) else {
+            return;
+        };
         match event {
             wl_output::Event::Name { name } => info.name = name,
-            wl_output::Event::Geometry { transform: WEnum::Value(t), .. } => info.transform = Some(t),
+            wl_output::Event::Geometry {
+                transform: WEnum::Value(t),
+                ..
+            } => info.transform = Some(t),
             _ => {}
         }
     }
@@ -561,7 +685,9 @@ impl Dispatch<WlSeat, ()> for State {
         _: &Connection,
         handle: &QueueHandle<State>,
     ) {
-        if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(c) } = event
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(c),
+        } = event
             && c.contains(wl_seat::Capability::Keyboard)
             && state.keyboard.is_none()
         {
@@ -579,10 +705,23 @@ impl Dispatch<WlKeyboard, ()> for State {
         _: &Connection,
         _: &QueueHandle<State>,
     ) {
-        if let wl_keyboard::Event::Keymap { format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1), fd, size } = event {
+        if let wl_keyboard::Event::Keymap {
+            format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+            fd,
+            size,
+        } = event
+        {
             let size = size as usize;
-            let address =
-                unsafe { libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ, libc::MAP_PRIVATE, fd.as_raw_fd(), 0) };
+            let address = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    size,
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE,
+                    fd.as_raw_fd(),
+                    0,
+                )
+            };
             if address != libc::MAP_FAILED {
                 let bytes = unsafe { std::slice::from_raw_parts(address.cast::<u8>(), size) };
                 let text = bytes.split(|b| *b == 0).next().unwrap_or_default();
@@ -600,7 +739,13 @@ impl Shot {
             && self.raw.is_none()
         {
             let (width, height, stride) = (width as usize, height as usize, stride as usize);
-            self.raw = Some(Raw { format, width, height, stride, upside_down: false });
+            self.raw = Some(Raw {
+                format,
+                width,
+                height,
+                stride,
+                upside_down: false,
+            });
         }
     }
 }
@@ -618,11 +763,16 @@ macro_rules! shot_events {
             ) {
                 let shot = &mut state.shot;
                 match event {
-                    $module::Event::Buffer { format, width, height, stride } => shot.offer(format, width, height, stride),
+                    $module::Event::Buffer {
+                        format,
+                        width,
+                        height,
+                        stride,
+                    } => shot.offer(format, width, height, stride),
                     $module::Event::BufferDone => shot.offered = true,
-                    $module::Event::Flags { flags: WEnum::Value(flags) } => {
-                        shot.upside_down = flags.contains($module::Flags::YInvert)
-                    }
+                    $module::Event::Flags {
+                        flags: WEnum::Value(flags),
+                    } => shot.upside_down = flags.contains($module::Flags::YInvert),
                     $module::Event::Ready { .. } => shot.outcome = Some(true),
                     $module::Event::Failed => shot.outcome = Some(false),
                     _ => {}
@@ -635,13 +785,37 @@ shot_events!(ScreenFrame, screen_frame);
 shot_events!(WindowFrame, window_frame);
 
 impl Dispatch<WlBuffer, ()> for State {
-    fn event(_: &mut State, _: &WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {}
+    fn event(
+        _: &mut State,
+        _: &WlBuffer,
+        _: wl_buffer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<State>,
+    ) {
+    }
 }
 impl Dispatch<WlShm, ()> for State {
-    fn event(_: &mut State, _: &WlShm, _: wl_shm::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {}
+    fn event(
+        _: &mut State,
+        _: &WlShm,
+        _: wl_shm::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<State>,
+    ) {
+    }
 }
 impl Dispatch<WlShmPool, ()> for State {
-    fn event(_: &mut State, _: &WlShmPool, _: wl_shm_pool::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {}
+    fn event(
+        _: &mut State,
+        _: &WlShmPool,
+        _: wl_shm_pool::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<State>,
+    ) {
+    }
 }
 delegate_noop!(State: ScreenCapture);
 delegate_noop!(State: WindowCapture);
@@ -672,6 +846,9 @@ mod tests {
         for (code, c) in SPARE_KEYS.iter().zip(&extra) {
             assert_eq!(state.key_get_utf32((*code).into()), *c as u32, "{c}");
         }
-        assert_eq!(state.key_get_utf8((keys::evdev("q").unwrap() + 8).into()), "q");
+        assert_eq!(
+            state.key_get_utf8((keys::evdev("q").unwrap() + 8).into()),
+            "q"
+        );
     }
 }

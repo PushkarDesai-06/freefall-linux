@@ -223,8 +223,20 @@ struct Outgoing<'a, T: Serialize> {
     data: &'a T,
 }
 
-pub fn encode(kind: &str, session: Option<&str>, ts: f64, id: u64, data: &impl Serialize) -> String {
-    let envelope = Outgoing { kind, id: format!("evt_{id:016x}"), session, ts, data };
+pub fn encode(
+    kind: &str,
+    session: Option<&str>,
+    ts: f64,
+    id: u64,
+    data: &impl Serialize,
+) -> String {
+    let envelope = Outgoing {
+        kind,
+        id: format!("evt_{id:016x}"),
+        session,
+        ts,
+        data,
+    };
     serde_json::to_string(&envelope).expect("wire types serialize")
 }
 
@@ -286,7 +298,9 @@ pub struct TaskUpdated {
 
 impl TaskUpdated {
     pub fn last_note(&self) -> Option<&str> {
-        self.notes.as_str().or_else(|| self.notes.as_array()?.last()?.as_str())
+        self.notes
+            .as_str()
+            .or_else(|| self.notes.as_array()?.last()?.as_str())
     }
 }
 
@@ -317,7 +331,8 @@ struct Incoming {
 
 impl BrainEvent {
     pub fn parse(text: &str) -> Result<BrainEvent, String> {
-        let Incoming { kind, data } = serde_json::from_str(text).map_err(|e| format!("bad envelope: {e}"))?;
+        let Incoming { kind, data } =
+            serde_json::from_str(text).map_err(|e| format!("bad envelope: {e}"))?;
         fn read<T: serde::de::DeserializeOwned>(kind: &str, data: Value) -> Result<T, String> {
             serde_json::from_value(data).map_err(|e| format!("bad {kind}: {e}"))
         }

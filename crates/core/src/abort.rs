@@ -40,7 +40,11 @@ impl Abort {
     }
 
     pub fn check(&self) -> Result<(), String> {
-        if self.reason().is_some() { Err(INTERRUPTED.into()) } else { Ok(()) }
+        if self.reason().is_some() {
+            Err(INTERRUPTED.into())
+        } else {
+            Ok(())
+        }
     }
 
     pub fn sleep(&self, total: Duration) -> Result<(), String> {

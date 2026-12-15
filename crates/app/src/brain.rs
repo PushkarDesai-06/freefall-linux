@@ -1,0 +1,170 @@
+//! The Python brain as a child process. It stops when this end of its stdin
+//! closes, so it never outlives the app.
+
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
+
+use freefall_core::abort::Abort;
+use freefall_core::transport::WsTransport;
+use serde_json::Value;
+
+use crate::settings;
+
+const START_LIMIT: Duration = Duration::from_secs(30);
+
+pub struct Brain {
+    pub model: String,
+    /// None for a brain the user started (`FREEFALL_BRAIN_PORT`).
+    child: Option<Child>,
+    port: u16,
+    token: String,
+}
+
+/// `$FREEFALL_BRAIN`, the installed one, or the one of this checkout.
+pub fn program() -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os("FREEFALL_BRAIN") {
+        return Ok(path.into());
+    }
+    let checkout = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../brain/.venv");
+    let homes = [settings::data_dir().join("brain"), checkout];
+    let found = homes
+        .iter()
+        .map(|home| home.join("bin/freefall-brain"))
+        .find(|p| p.is_file());
+    found.ok_or_else(|| "the Freefall brain is not installed; run ./install.sh".into())
+}
+
+fn random_token() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    let read = File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
+    read.map_err(|e| format!("no random numbers: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+pub fn log_path() -> PathBuf {
+    settings::state_dir().join("brain.log")
+}
+
+fn last_log_line() -> String {
+    let text = std::fs::read_to_string(log_path()).unwrap_or_default();
+    text.lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| format!(": {}", l.trim()))
+        .unwrap_or_default()
+}
+
+impl Brain {
+    pub fn start(model: &str, abort: &Abort) -> Result<Brain, String> {
+        if let Some(port) = std::env::var("FREEFALL_BRAIN_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+        {
+            let token = std::env::var("FREEFALL_BRAIN_TOKEN").unwrap_or_default();
+            return Ok(Brain {
+                model: model.into(),
+                child: None,
+                port,
+                token,
+            });
+        }
+        let token = random_token()?;
+        std::fs::create_dir_all(settings::state_dir()).ok();
+        let log = File::create(log_path()).map_or_else(|_| Stdio::null(), Stdio::from);
+        let child = Command::new(program()?)
+            .args([
+                "serve",
+                "--provider",
+                model,
+                "--port",
+                "0",
+                "--exit-with-app",
+            ])
+            .env("FREEFALL_BRAIN_TOKEN", &token)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(log)
+            .spawn()
+            .map_err(|e| format!("cannot start the brain: {e}"))?;
+        let mut brain = Brain {
+            model: model.into(),
+            child: Some(child),
+            port: 0,
+            token,
+        };
+        brain.port = brain.ready(abort)?;
+        Ok(brain)
+    }
+
+    fn ready(&mut self, abort: &Abort) -> Result<u16, String> {
+        let stdout = self
+            .child
+            .as_mut()
+            .and_then(|c| c.stdout.take())
+            .ok_or("the brain has no output")?;
+        let (tx, rx) = channel();
+        // Keeps reading, so the brain can never block on a full pipe.
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                tx.send(line).ok();
+            }
+        });
+        let end = Instant::now() + START_LIMIT;
+        while Instant::now() < end {
+            abort.check()?;
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(line) => {
+                    let ready = serde_json::from_str::<Value>(&line)
+                        .ok()
+                        .filter(|v| v["ready"] == true);
+                    if let Some(port) = ready
+                        .and_then(|v| v["port"].as_u64())
+                        .and_then(|p| u16::try_from(p).ok())
+                    {
+                        return Ok(port);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(format!(
+                        "the brain stopped while starting{}",
+                        last_log_line()
+                    ));
+                }
+            }
+        }
+        Err("the brain took too long to start".into())
+    }
+
+    pub fn connect(&self) -> Result<WsTransport, String> {
+        WsTransport::connect(self.port, &self.token, Duration::from_secs(10))
+    }
+
+    pub fn alive(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .is_none_or(|c| matches!(c.try_wait(), Ok(None)))
+    }
+}
+
+impl Drop for Brain {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        drop(child.stdin.take());
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        child.kill().ok();
+        child.wait().ok();
+    }
+}

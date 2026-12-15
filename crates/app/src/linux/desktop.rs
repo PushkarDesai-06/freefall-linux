@@ -12,11 +12,12 @@ use super::access::{Access, Awake};
 use super::apps::{Apps, Target};
 use super::hypr::{Bind, Client, Hypr, Monitor};
 use super::keys::{self, Layout};
-use super::picture::{compose, sent_size};
+use super::picture::{Picture, compose, sent_size};
 use super::process;
 use super::wayland::Wayland;
 
 pub const PANEL_NAMESPACE: &str = "freefall-panel";
+const PANEL_COVER: [u8; 3] = [0x2a, 0x2d, 0x36];
 const OPEN_LIMIT: Duration = Duration::from_secs(10);
 const KEYS_AT_ONCE: usize = 10;
 
@@ -42,7 +43,7 @@ impl Linux {
         }
         Ok(Linux {
             wayland: Wayland::connect()?,
-            _awake: Awake::new(),
+            _awake: Awake::wake(),
             // Without it the agent still works through the keyboard.
             access: Access::connect().ok(),
             apps: Apps::installed(),
@@ -59,15 +60,24 @@ impl Linux {
     }
 
     fn places(&self) -> Vec<(String, Rect)> {
-        self.monitors().into_iter().map(|m| (m.name.clone(), m.rect())).collect()
+        self.monitors()
+            .into_iter()
+            .map(|m| (m.name.clone(), m.rect()))
+            .collect()
     }
 
     fn window(&self, client: &Client, visible: bool) -> Option<Window> {
         let pid = u32::try_from(client.pid).ok()?;
-        let app = self.apps.of_window(&client.class, &client.initial_class).map(|a| a.name.clone());
+        let app = self
+            .apps
+            .of_window(&client.class, &client.initial_class)
+            .map(|a| a.name.clone());
         Some(Window {
             id: client.id()?,
-            process: Process { pid, started: process::started(pid)? },
+            process: Process {
+                pid,
+                started: process::started(pid)?,
+            },
             app: app.unwrap_or_else(|| client.class.clone()),
             title: client.title.clone(),
             rect: client.rect(),
@@ -81,13 +91,18 @@ impl Linux {
         if self.access.is_none() {
             self.access = Some(Access::connect()?);
         }
-        self.access.as_mut().ok_or_else(|| "no accessibility".into())
+        self.access
+            .as_mut()
+            .ok_or_else(|| "no accessibility".into())
     }
 
     fn layout(&mut self) -> &Layout {
         let group = self.hypr.layout_index();
         let keymap = self.wayland.keymap().unwrap_or_default();
-        let current = self.layout.as_ref().is_some_and(|(text, g, _)| *text == keymap && *g == group);
+        let current = self
+            .layout
+            .as_ref()
+            .is_some_and(|(text, g, _)| *text == keymap && *g == group);
         if !current {
             let layout = Layout::from_keymap(&keymap, group).unwrap_or_else(Layout::us);
             self.layout = Some((keymap, group, layout));
@@ -97,7 +112,13 @@ impl Linux {
 
     fn strokes(&mut self, text: &str) -> Option<Vec<(u32, String)>> {
         let layout = self.layout();
-        text.chars().map(|c| layout.char(c).map(|(code, mods)| (code, keys::modifier_names(mods)))).collect()
+        text.chars()
+            .map(|c| {
+                layout
+                    .char(c)
+                    .map(|(code, mods)| (code, keys::modifier_names(mods)))
+            })
+            .collect()
     }
 
     fn still_there(&mut self, window: WindowId) -> bool {
@@ -107,7 +128,9 @@ impl Linux {
     fn send(&mut self, window: &Window, strokes: &[(u32, String)]) -> Result<&'static str, String> {
         for batch in strokes.chunks(KEYS_AT_ONCE) {
             self.abort.check()?;
-            self.hypr.send_keys(window.id, batch).map_err(|e| format!("input_failed: {e}"))?;
+            self.hypr
+                .send_keys(window.id, batch)
+                .map_err(|e| format!("input_failed: {e}"))?;
             if strokes.len() > KEYS_AT_ONCE {
                 self.abort.sleep(Duration::from_millis(12))?;
             }
@@ -115,7 +138,11 @@ impl Linux {
         Ok("window-keys")
     }
 
-    fn new_window(&mut self, before: &[Window], wanted: impl Fn(&Client) -> bool) -> Result<Option<WindowId>, String> {
+    fn new_window(
+        &mut self,
+        before: &[Window],
+        wanted: impl Fn(&Client) -> bool,
+    ) -> Result<Option<WindowId>, String> {
         let end = Instant::now() + OPEN_LIMIT;
         let mut other_since: Option<(Instant, WindowId)> = None;
         while Instant::now() < end {
@@ -128,10 +155,15 @@ impl Linux {
             // A program may open its window under a name its launcher does
             // not mention. Give the expected one a moment to come first.
             match other_since {
-                Some((since, id)) if since.elapsed() > Duration::from_millis(1200) => return Ok(Some(id)),
+                Some((since, id)) if since.elapsed() > Duration::from_millis(1200) => {
+                    return Ok(Some(id));
+                }
                 Some(_) => {}
                 None => {
-                    other_since = clients.iter().find(|(c, _)| fresh(c)).and_then(|(c, _)| Some((Instant::now(), c.id()?)))
+                    other_since = clients
+                        .iter()
+                        .find(|(c, _)| fresh(c))
+                        .and_then(|(c, _)| Some((Instant::now(), c.id()?)))
                 }
             }
         }
@@ -153,14 +185,23 @@ impl Desktop for Linux {
         let info = |m: Monitor| {
             let r = m.rect();
             let id = u32::try_from(m.id).ok()?;
-            Some(DisplayInfo { id, width_pt: r.w, height_pt: r.h, scale: m.scale, origin: [r.x, r.y] })
+            Some(DisplayInfo {
+                id,
+                width_pt: r.w,
+                height_pt: r.h,
+                scale: m.scale,
+                origin: [r.x, r.y],
+            })
         };
         self.monitors().into_iter().filter_map(info).collect()
     }
 
     fn windows(&mut self) -> Vec<Window> {
         let clients = self.hypr.clients(&self.monitors()).unwrap_or_default();
-        clients.iter().filter_map(|(client, visible)| self.window(client, *visible)).collect()
+        clients
+            .iter()
+            .filter_map(|(client, visible)| self.window(client, *visible))
+            .collect()
     }
 
     fn active(&mut self) -> Option<WindowId> {
@@ -183,10 +224,33 @@ impl Desktop for Linux {
         if self.hypr.locked() {
             return Err("the screen is locked".into());
         }
-        let monitor = self.monitors().into_iter().find(|m| m.id == display as i64).ok_or("that display is gone")?;
+        let monitor = self
+            .monitors()
+            .into_iter()
+            .find(|m| m.id == display as i64)
+            .ok_or("that display is gone")?;
         let picture = self.wayland.capture_screen(&monitor.name)?;
         let (w, h) = sent_size(picture.width as f64, picture.height as f64);
-        picture.scaled(w, h).into_frame()
+        let mut picture = picture.scaled(w, h);
+        // The panel is not part of the user's screen, and its own changes
+        // must not look like an app reacting.
+        let place = monitor.rect();
+        let scale = w as f64 / place.w;
+        for panel in self.own_panels() {
+            let edge = |from: f64, start: f64| ((from - start) * scale).round() as i64;
+            let (left, top) = (edge(panel.x, place.x), edge(panel.y, place.y));
+            let (right, bottom) = (
+                edge(panel.x + panel.w, place.x),
+                edge(panel.y + panel.h, place.y),
+            );
+            let cover = Picture::plain(
+                (right - left).max(0) as usize,
+                (bottom - top).max(0) as usize,
+                PANEL_COVER,
+            );
+            picture.paste(&cover, left, top);
+        }
+        picture.into_frame()
     }
 
     fn capture_windows(&mut self, windows: &[Window], region: Rect) -> Result<Frame, String> {
@@ -216,23 +280,38 @@ impl Desktop for Linux {
         self.access()?.reread(window, handle)
     }
 
-    fn act(&mut self, window: &Window, element: &Element, action: &ElementAction) -> Result<&'static str, String> {
+    fn act(
+        &mut self,
+        window: &Window,
+        element: &Element,
+        action: &ElementAction,
+    ) -> Result<&'static str, String> {
         self.abort.check()?;
         match action {
             ElementAction::Focus => {
                 let focused = self.access()?.focus(&element.handle);
                 self.field = Some((window.id, element.handle.clone()));
-                if focused { Ok("ax-focus") } else { Err("no_element_here: it cannot be focused".into()) }
+                if focused {
+                    Ok("ax-focus")
+                } else {
+                    Err("no_element_here: it cannot be focused".into())
+                }
             }
             ElementAction::Press => {
                 if self.access()?.press(&element.handle) {
                     return Ok("ax-press");
                 }
                 // No action to call: do what a keyboard user would.
-                if !self.access()?.can_focus(&element.handle) || !self.access()?.focus(&element.handle) {
+                if !self.access()?.can_focus(&element.handle)
+                    || !self.access()?.focus(&element.handle)
+                {
                     return Err("no_element_here: it cannot be pressed".into());
                 }
-                let key = if matches!(element.role, "row" | "link" | "cell") { "return" } else { "space" };
+                let key = if matches!(element.role, "row" | "link" | "cell") {
+                    "return"
+                } else {
+                    "space"
+                };
                 self.press_in(window, &[key.to_string()], 1)
             }
             ElementAction::Insert(text) => {
@@ -251,18 +330,34 @@ impl Desktop for Linux {
 
     fn takes_shortcut(&mut self, combo: &[String]) -> bool {
         let mask = |skip: usize| {
-            combo.iter().enumerate().filter(|(i, _)| *i != skip).filter_map(|(_, k)| keys::modifier(k)).fold(0, |a, b| a | b)
+            combo
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != skip)
+                .filter_map(|(_, k)| keys::modifier(k))
+                .fold(0, |a, b| a | b)
         };
         let all_modifiers = keys::SHIFT | keys::CTRL | keys::ALT | keys::SUPER;
         let taken = |i: usize, bind: &Bind| {
             let same_mods = bind.modmask & all_modifiers == mask(i);
-            !bind.mouse && bind.submap.is_empty() && same_mods && keys::same_key(&bind.key, bind.keycode, &combo[i])
+            !bind.mouse
+                && bind.submap.is_empty()
+                && same_mods
+                && keys::same_key(&bind.key, bind.keycode, &combo[i])
         };
         (0..combo.len()).any(|i| self.binds.iter().any(|b| taken(i, b)))
     }
 
-    fn press_in(&mut self, window: &Window, keys: &[String], times: u32) -> Result<&'static str, String> {
-        let (code, mods) = self.layout().combo(keys).ok_or("bad_command: no such key")?;
+    fn press_in(
+        &mut self,
+        window: &Window,
+        keys: &[String],
+        times: u32,
+    ) -> Result<&'static str, String> {
+        let (code, mods) = self
+            .layout()
+            .combo(keys)
+            .ok_or("bad_command: no such key")?;
         let stroke = (code, keys::modifier_names(mods));
         self.field = None;
         self.send(window, &vec![stroke; times as usize])
@@ -273,7 +368,11 @@ impl Desktop for Linux {
             return self.send(window, &strokes);
         }
         // Characters this keyboard layout does not have.
-        let last = self.field.clone().filter(|(id, _)| *id == window.id).map(|(_, handle)| handle);
+        let last = self
+            .field
+            .clone()
+            .filter(|(id, _)| *id == window.id)
+            .map(|(_, handle)| handle);
         let access = self.access()?;
         match access.focused_field(window).or(last) {
             Some(field) if access.insert(&field, text) => Ok("ax-insert"),
@@ -286,7 +385,11 @@ impl Desktop for Linux {
         let posted = self.wayland.post(events, &places, &self.abort);
         posted.map(|_| "virtual-input").map_err(|e| {
             let known = e.starts_with(INTERRUPTED) || e.starts_with("input_failed");
-            if known { e } else { format!("input_failed: {e}") }
+            if known {
+                e
+            } else {
+                format!("input_failed: {e}")
+            }
         })
     }
 
@@ -317,20 +420,28 @@ impl Desktop for Linux {
         let window = match &target {
             Target::App(app) => {
                 // Most recently seen first: `clients` is topmost first.
-                let running = clients.iter().filter(|(c, _)| app.owns(&c.class, &c.initial_class));
-                let running = running.max_by_key(|(_, visible)| *visible).and_then(|(c, _)| c.id());
+                let running = clients
+                    .iter()
+                    .filter(|(c, _)| app.owns(&c.class, &c.initial_class));
+                let running = running
+                    .max_by_key(|(_, visible)| *visible)
+                    .and_then(|(c, _)| c.id());
                 match running {
                     Some(id) => Some(id),
                     None => {
                         let command = format!("gtk-launch {}", shell_word(&app.id));
-                        self.hypr.launch(&command, focus).map_err(|e| format!("input_failed: {e}"))?;
+                        self.hypr
+                            .launch(&command, focus)
+                            .map_err(|e| format!("input_failed: {e}"))?;
                         self.new_window(&before, |c| app.owns(&c.class, &c.initial_class))?
                     }
                 }
             }
             Target::Folder(path) => {
                 let command = format!("xdg-open {}", shell_word(&path.to_string_lossy()));
-                self.hypr.launch(&command, focus).map_err(|e| format!("input_failed: {e}"))?;
+                self.hypr
+                    .launch(&command, focus)
+                    .map_err(|e| format!("input_failed: {e}"))?;
                 self.new_window(&before, |_| true)?
             }
         };

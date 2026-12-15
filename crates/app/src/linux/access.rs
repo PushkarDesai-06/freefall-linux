@@ -36,7 +36,10 @@ impl Node {
 
     fn from_handle(handle: &Handle) -> Option<Node> {
         let (bus, path) = handle.0.split_once('|')?;
-        Some(Node { bus: bus.into(), path: ObjectPath::try_from(path).ok()?.into() })
+        Some(Node {
+            bus: bus.into(),
+            path: ObjectPath::try_from(path).ok()?.into(),
+        })
     }
 }
 
@@ -117,7 +120,9 @@ async fn limited<T>(limit: Duration, work: impl Future<Output = zbus::Result<T>>
 impl Access {
     pub fn connect() -> Result<Access, String> {
         wait(async {
-            let session = Connection::session().await.map_err(|e| format!("no session bus: {e}"))?;
+            let session = Connection::session()
+                .await
+                .map_err(|e| format!("no session bus: {e}"))?;
             let launcher = Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus")
                 .await
                 .map_err(|e| e.to_string())?;
@@ -129,8 +134,13 @@ impl Access {
                 let address: zbus::Address = address.as_str().try_into()?;
                 zbus::connection::Builder::address(address)?.build().await
             };
-            let bus = bus.await.map_err(|e| format!("cannot join the accessibility bus: {e}"))?;
-            Ok(Access { bus, apps: HashMap::new() })
+            let bus = bus
+                .await
+                .map_err(|e| format!("cannot join the accessibility bus: {e}"))?;
+            Ok(Access {
+                bus,
+                apps: HashMap::new(),
+            })
         })
     }
 
@@ -151,12 +161,21 @@ impl Access {
         self.call_with(node, interface, method, &()).await
     }
 
-    async fn call_with<B, T>(&self, node: &Node, interface: &'static str, method: &'static str, body: &B) -> Option<T>
+    async fn call_with<B, T>(
+        &self,
+        node: &Node,
+        interface: &'static str,
+        method: &'static str,
+        body: &B,
+    ) -> Option<T>
     where
         B: serde::Serialize + zbus::zvariant::DynamicType,
         T: serde::de::DeserializeOwned + zbus::zvariant::Type,
     {
-        limited(CALL_LIMIT, async { self.proxy(node, interface).await?.call(method, body).await }).await
+        limited(CALL_LIMIT, async {
+            self.proxy(node, interface).await?.call(method, body).await
+        })
+        .await
     }
 
     async fn text_property(&self, node: &Node, name: &'static str) -> String {
@@ -168,32 +187,59 @@ impl Access {
     }
 
     async fn children(&self, node: &Node) -> Vec<Node> {
-        let found: Vec<(String, OwnedObjectPath)> =
-            self.call(node, "Accessible", "GetChildren").await.unwrap_or_default();
+        let found: Vec<(String, OwnedObjectPath)> = self
+            .call(node, "Accessible", "GetChildren")
+            .await
+            .unwrap_or_default();
         let real = |path: &OwnedObjectPath| !path.as_str().ends_with("/null");
-        found.into_iter().filter(|(_, path)| real(path)).map(|(bus, path)| Node { bus, path }).collect()
+        found
+            .into_iter()
+            .filter(|(_, path)| real(path))
+            .map(|(bus, path)| Node { bus, path })
+            .collect()
     }
 
     async fn states(&self, node: &Node) -> States {
-        let words: Vec<u32> = self.call(node, "Accessible", "GetState").await.unwrap_or_default();
+        let words: Vec<u32> = self
+            .call(node, "Accessible", "GetState")
+            .await
+            .unwrap_or_default();
         let word = |i: usize| words.get(i).copied().unwrap_or(0) as u64;
         States(word(0) | word(1) << 32)
     }
 
     async fn extents(&self, node: &Node) -> Option<Rect> {
-        let (x, y, w, h): (i32, i32, i32, i32) =
-            self.call_with(node, "Component", "GetExtents", &WINDOW_COORDS).await?;
-        (w > 0 && h > 0 && x > i32::MIN / 2).then_some(Rect { x: x as f64, y: y as f64, w: w as f64, h: h as f64 })
+        let (x, y, w, h): (i32, i32, i32, i32) = self
+            .call_with(node, "Component", "GetExtents", &WINDOW_COORDS)
+            .await?;
+        (w > 0 && h > 0 && x > i32::MIN / 2).then_some(Rect {
+            x: x as f64,
+            y: y as f64,
+            w: w as f64,
+            h: h as f64,
+        })
     }
 
-    async fn look(&self, node: Node, depth: usize, parent: Option<usize>) -> Option<(Seen, Vec<Node>)> {
+    async fn look(
+        &self,
+        node: Node,
+        depth: usize,
+        parent: Option<usize>,
+    ) -> Option<(Seen, Vec<Node>)> {
         let (role_number, states, rect, children) = join!(
             self.call::<u32>(&node, "Accessible", "GetRole"),
             self.states(&node),
             self.extents(&node),
             self.children(&node)
         );
-        let seen = Seen { node, role_number: role_number?, states, rect: rect.unwrap_or_default(), depth, parent };
+        let seen = Seen {
+            node,
+            role_number: role_number?,
+            states,
+            rect: rect.unwrap_or_default(),
+            depth,
+            parent,
+        };
         Some((seen, children))
     }
 
@@ -204,17 +250,26 @@ impl Access {
         {
             return Some(bus.clone());
         }
-        let registry = Node { bus: format!("{A11Y}.Registry"), path: ObjectPath::try_from(ROOT).ok()?.into() };
+        let registry = Node {
+            bus: format!("{A11Y}.Registry"),
+            path: ObjectPath::try_from(ROOT).ok()?.into(),
+        };
         let apps = self.children(&registry).await;
         let pids = join_all(apps.iter().map(|app| self.pid_of(&app.bus))).await;
-        self.apps = pids.into_iter().zip(apps).filter_map(|(pid, app)| Some((pid?, app.bus))).collect();
+        self.apps = pids
+            .into_iter()
+            .zip(apps)
+            .filter_map(|(pid, app)| Some((pid?, app.bus)))
+            .collect();
         self.apps.get(&pid).cloned()
     }
 
     async fn pid_of(&self, bus: &str) -> Option<u32> {
         let ask = async {
             let proxy = zbus::fdo::DBusProxy::new(&self.bus).await?;
-            Ok(proxy.get_connection_unix_process_id(bus.try_into().map_err(zbus::Error::from)?).await?)
+            Ok(proxy
+                .get_connection_unix_process_id(bus.try_into().map_err(zbus::Error::from)?)
+                .await?)
         };
         limited(CALL_LIMIT, ask).await
     }
@@ -223,10 +278,17 @@ impl Access {
     /// coordinates are from the desktop's.
     async fn frame(&mut self, window: &Window) -> Option<(Node, f64, f64)> {
         let bus = self.app(window.process.pid).await?;
-        let root = Node { bus, path: ObjectPath::try_from(ROOT).ok()?.into() };
+        let root = Node {
+            bus,
+            path: ObjectPath::try_from(ROOT).ok()?.into(),
+        };
         let frames = self.children(&root).await;
         let facts = join_all(frames.iter().map(|f| async {
-            let (name, rect, states) = join!(self.text_property(f, "Name"), self.extents(f), self.states(f));
+            let (name, rect, states) = join!(
+                self.text_property(f, "Name"),
+                self.extents(f),
+                self.states(f)
+            );
             (name, rect, states)
         }))
         .await;
@@ -237,9 +299,19 @@ impl Access {
             (!titled, !states.has(States::SHOWING), size as i64)
         };
         let best = (0..frames.len()).min_by_key(|i| score(&facts[*i]))?;
-        let frame = facts[best].1.unwrap_or(Rect { w: window.rect.w, h: window.rect.h, ..Default::default() });
+        let frame = facts[best].1.unwrap_or(Rect {
+            w: window.rect.w,
+            h: window.rect.h,
+            ..Default::default()
+        });
         // A floating GTK window counts its invisible shadow as its own.
-        let margin = |outer: f64, inner: f64| if outer > inner { (outer - inner) / 2.0 } else { 0.0 };
+        let margin = |outer: f64, inner: f64| {
+            if outer > inner {
+                (outer - inner) / 2.0
+            } else {
+                0.0
+            }
+        };
         let dx = window.rect.x - frame.x - margin(frame.w, window.rect.w);
         let dy = window.rect.y - frame.y - margin(frame.h, window.rect.h);
         Some((frames[best].clone(), dx, dy))
@@ -258,13 +330,17 @@ impl Access {
                 if seen.len() >= MAX_NODES || Instant::now() > end {
                     return seen;
                 }
-                let looks = batch.iter().map(|(node, parent)| self.look(node.clone(), depth, *parent));
+                let looks = batch
+                    .iter()
+                    .map(|(node, parent)| self.look(node.clone(), depth, *parent));
                 for (one, children) in join_all(looks).await.into_iter().flatten() {
                     let hidden = depth > 0 && !one.states.has(States::SHOWING);
-                    let elsewhere = inside.is_some_and(|(x, y)| one.rect.w > 0.0 && !one.rect.contains(x, y));
+                    let elsewhere =
+                        inside.is_some_and(|(x, y)| one.rect.w > 0.0 && !one.rect.contains(x, y));
                     // Menus stick out of their parents, so only leaf-like
                     // boxes may rule out what is under them.
-                    let may_stick_out = matches!(role(one.role_number), "menuitem" | "combobox" | "window");
+                    let may_stick_out =
+                        matches!(role(one.role_number), "menuitem" | "combobox" | "window");
                     if hidden || (elsewhere && !may_stick_out) {
                         continue;
                     }
@@ -282,15 +358,18 @@ impl Access {
     async fn describe(&self, seen: &Seen, dx: f64, dy: f64) -> Element {
         let node = &seen.node;
         let role = role(seen.role_number);
-        let secret = seen.role_number == PASSWORD_TEXT || (role == "field" && self.hides_its_text(node).await);
+        let secret = seen.role_number == PASSWORD_TEXT
+            || (role == "field" && self.hides_its_text(node).await);
         let (mut name, description, value) = join!(
             self.text_property(node, "Name"),
             self.text_property(node, "Description"),
             self.value(seen, role, secret)
         );
         let description = if role == "field" && description.is_empty() {
-            let mut extra: HashMap<String, String> =
-                self.call(node, "Accessible", "GetAttributes").await.unwrap_or_default();
+            let mut extra: HashMap<String, String> = self
+                .call(node, "Accessible", "GetAttributes")
+                .await
+                .unwrap_or_default();
             extra.remove("placeholder-text").unwrap_or_default()
         } else {
             description
@@ -298,7 +377,14 @@ impl Access {
         if name.is_empty() && !matches!(role, "field" | "group" | "window") {
             name = self.name_from_inside(node).await;
         }
-        let clean = |s: String| s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect::<String>();
+        let clean = |s: String| {
+            s.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(200)
+                .collect::<String>()
+        };
         let r = seen.rect;
         Element {
             handle: node.handle(),
@@ -308,14 +394,21 @@ impl Access {
             value,
             enabled: seen.states.has(States::ENABLED) || seen.states.has(States::SENSITIVE),
             secret,
-            rect: Rect { x: r.x + dx, y: r.y + dy, ..r },
+            rect: Rect {
+                x: r.x + dx,
+                y: r.y + dy,
+                ..r
+            },
         }
     }
 
     /// GTK 4 gives a password box the role of a plain one. Its text then
     /// reads back as bullets, which is enough to recognise it.
     async fn hides_its_text(&self, node: &Node) -> bool {
-        let text: String = self.call_with(node, "Text", "GetText", &(0i32, 1i32)).await.unwrap_or_default();
+        let text: String = self
+            .call_with(node, "Text", "GetText", &(0i32, 1i32))
+            .await
+            .unwrap_or_default();
         text.chars().next().is_some_and(|c| "•●∙".contains(c))
     }
 
@@ -324,7 +417,9 @@ impl Access {
         match role {
             _ if secret => None,
             "field" => {
-                let text: String = self.call_with(&seen.node, "Text", "GetText", &(0i32, VALUE_CHARS)).await?;
+                let text: String = self
+                    .call_with(&seen.node, "Text", "GetText", &(0i32, VALUE_CHARS))
+                    .await?;
                 (!text.is_empty()).then_some(text)
             }
             "slider" => {
@@ -334,10 +429,22 @@ impl Access {
                 };
                 limited(CALL_LIMIT, read).await.map(|v| format!("{v}"))
             }
-            "checkbox" | "radio" => Some(if states.has(States::CHECKED) { "on" } else { "off" }.into()),
-            "button" | "menuitem" if states.has(States::CHECKABLE) => {
-                Some(if states.has(States::CHECKED) { "on" } else { "off" }.into())
-            }
+            "checkbox" | "radio" => Some(
+                if states.has(States::CHECKED) {
+                    "on"
+                } else {
+                    "off"
+                }
+                .into(),
+            ),
+            "button" | "menuitem" if states.has(States::CHECKABLE) => Some(
+                if states.has(States::CHECKED) {
+                    "on"
+                } else {
+                    "off"
+                }
+                .into(),
+            ),
             _ => None,
         }
     }
@@ -348,7 +455,12 @@ impl Access {
             let children = join_all(level.iter().map(|n| self.children(n))).await;
             level = children.into_iter().flatten().take(12).collect();
             let names = join_all(level.iter().map(|n| self.text_property(n, "Name"))).await;
-            let name = names.into_iter().filter(|n| !n.trim().is_empty()).take(4).collect::<Vec<_>>().join(" ");
+            let name = names
+                .into_iter()
+                .filter(|n| !n.trim().is_empty())
+                .take(4)
+                .collect::<Vec<_>>()
+                .join(" ");
             if !name.is_empty() {
                 return name;
             }
@@ -358,10 +470,15 @@ impl Access {
 
     pub fn elements(&mut self, window: &Window) -> Result<Vec<Element>, String> {
         wait(async {
-            let (frame, dx, dy) = self.frame(window).await.ok_or("this app does not share its controls")?;
+            let (frame, dx, dy) = self
+                .frame(window)
+                .await
+                .ok_or("this app does not share its controls")?;
             let seen = self.walk(frame, None).await;
-            let listed: Vec<&Seen> =
-                seen.iter().filter(|s| !matches!(role(s.role_number), "group" | "window") && s.rect.w > 0.0).collect();
+            let listed: Vec<&Seen> = seen
+                .iter()
+                .filter(|s| !matches!(role(s.role_number), "group" | "window") && s.rect.w > 0.0)
+                .collect();
             let mut out = Vec::with_capacity(listed.len());
             for batch in listed.chunks(AT_ONCE) {
                 out.extend(join_all(batch.iter().map(|s| self.describe(s, dx, dy))).await);
@@ -371,13 +488,22 @@ impl Access {
     }
 
     /// What a click at this place on the desktop would reach.
-    pub fn element_at(&mut self, window: &Window, x: f64, y: f64) -> Result<Option<Element>, String> {
+    pub fn element_at(
+        &mut self,
+        window: &Window,
+        x: f64,
+        y: f64,
+    ) -> Result<Option<Element>, String> {
         wait(async {
-            let Some((frame, dx, dy)) = self.frame(window).await else { return Ok(None) };
+            let Some((frame, dx, dy)) = self.frame(window).await else {
+                return Ok(None);
+            };
             let (x, y) = (x - dx, y - dy);
             let seen = self.walk(frame, Some((x, y))).await;
             let here = (0..seen.len()).filter(|i| seen[*i].rect.contains(x, y));
-            let Some(deepest) = here.max_by_key(|i| (seen[*i].depth, *i)) else { return Ok(None) };
+            let Some(deepest) = here.max_by_key(|i| (seen[*i].depth, *i)) else {
+                return Ok(None);
+            };
             let mut at = Some(deepest);
             while let Some(i) = at {
                 let one = &seen[i];
@@ -400,13 +526,19 @@ impl Access {
 
     pub fn reread(&mut self, window: &Window, handle: &Handle) -> Result<Option<Element>, String> {
         wait(async {
-            let Some(node) = Node::from_handle(handle) else { return Ok(None) };
-            let Some((_, dx, dy)) = self.frame(window).await else { return Ok(None) };
+            let Some(node) = Node::from_handle(handle) else {
+                return Ok(None);
+            };
+            let Some((_, dx, dy)) = self.frame(window).await else {
+                return Ok(None);
+            };
             if self.app(window.process.pid).await.as_ref() != Some(&node.bus) {
                 return Ok(None);
             }
             match self.look(node, 0, None).await {
-                Some((seen, _)) if seen.states.has(States::SHOWING) => Ok(Some(self.describe(&seen, dx, dy).await)),
+                Some((seen, _)) if seen.states.has(States::SHOWING) => {
+                    Ok(Some(self.describe(&seen, dx, dy).await))
+                }
                 _ => Ok(None),
             }
         })
@@ -420,16 +552,29 @@ impl Access {
         let count = limited(CALL_LIMIT, read).await.unwrap_or(0).min(16);
         let mut names = Vec::new();
         for i in 0..count {
-            names.push(self.call_with::<_, String>(node, "Action", "GetName", &i).await.unwrap_or_default());
+            names.push(
+                self.call_with::<_, String>(node, "Action", "GetName", &i)
+                    .await
+                    .unwrap_or_default(),
+            );
         }
         names
     }
 
     pub fn press(&mut self, handle: &Handle) -> bool {
         wait(async {
-            let Some(node) = Node::from_handle(handle) else { return false };
-            let Some(which) = pick_action(&self.action_names(&node).await) else { return false };
-            let act = async { self.proxy(&node, "Action").await?.call::<_, _, bool>("DoAction", &(which as i32)).await };
+            let Some(node) = Node::from_handle(handle) else {
+                return false;
+            };
+            let Some(which) = pick_action(&self.action_names(&node).await) else {
+                return false;
+            };
+            let act = async {
+                self.proxy(&node, "Action")
+                    .await?
+                    .call::<_, _, bool>("DoAction", &(which as i32))
+                    .await
+            };
             match in_time(CALL_LIMIT, act).await {
                 Some(answer) => answer.unwrap_or(false),
                 // An app that opens a dialog may answer only once it closes.
@@ -440,15 +585,21 @@ impl Access {
 
     pub fn focus(&mut self, handle: &Handle) -> bool {
         wait(async {
-            let Some(node) = Node::from_handle(handle) else { return false };
-            self.call::<bool>(&node, "Component", "GrabFocus").await.unwrap_or(false)
+            let Some(node) = Node::from_handle(handle) else {
+                return false;
+            };
+            self.call::<bool>(&node, "Component", "GrabFocus")
+                .await
+                .unwrap_or(false)
         })
     }
 
     /// Insert at the cursor of a field, as typing would.
     pub fn insert(&mut self, handle: &Handle, text: &str) -> bool {
         wait(async {
-            let Some(node) = Node::from_handle(handle) else { return false };
+            let Some(node) = Node::from_handle(handle) else {
+                return false;
+            };
             if !self.states(&node).await.has(States::EDITABLE) {
                 return false;
             }
@@ -458,11 +609,13 @@ impl Access {
             };
             let caret = limited(CALL_LIMIT, caret).await.unwrap_or(0).max(0);
             let length = text.chars().count() as i32;
-            let inserted: Option<bool> =
-                self.call_with(&node, "EditableText", "InsertText", &(caret, text, length)).await;
+            let inserted: Option<bool> = self
+                .call_with(&node, "EditableText", "InsertText", &(caret, text, length))
+                .await;
             if inserted == Some(true) {
                 // GTK 4 leaves the cursor in front of what was inserted.
-                self.call_with::<_, bool>(&node, "Text", "SetCaretOffset", &(caret + length)).await;
+                self.call_with::<_, bool>(&node, "Text", "SetCaretOffset", &(caret + length))
+                    .await;
             }
             inserted.unwrap_or(false)
         })
@@ -480,16 +633,30 @@ impl Access {
 
     pub fn can_focus(&mut self, handle: &Handle) -> bool {
         wait(async {
-            let Some(node) = Node::from_handle(handle) else { return false };
+            let Some(node) = Node::from_handle(handle) else {
+                return false;
+            };
             self.states(&node).await.has(States::FOCUSABLE)
         })
     }
 }
 
-const PRESSES: [&str; 9] = ["click", "press", "activate", "jump", "toggle", "open", "select", "check", "do default"];
+const PRESSES: [&str; 9] = [
+    "click",
+    "press",
+    "activate",
+    "jump",
+    "toggle",
+    "open",
+    "select",
+    "check",
+    "do default",
+];
 
 fn exact_press(names: &[String]) -> Option<usize> {
-    PRESSES.iter().find_map(|p| names.iter().position(|n| n.eq_ignore_ascii_case(p)))
+    PRESSES
+        .iter()
+        .find_map(|p| names.iter().position(|n| n.eq_ignore_ascii_case(p)))
 }
 
 /// Apps name their actions freely. Anything that is not a plain press (a
@@ -500,7 +667,11 @@ fn pick_action(names: &[String]) -> Option<usize> {
         n.contains(*p) && !n.contains("menu")
     };
     exact_press(names)
-        .or_else(|| PRESSES.iter().find_map(|p| names.iter().position(|n| close(n, p))))
+        .or_else(|| {
+            PRESSES
+                .iter()
+                .find_map(|p| names.iter().position(|n| close(n, p)))
+        })
         .or_else(|| (!names.is_empty()).then_some(0))
 }
 
@@ -511,7 +682,7 @@ pub struct Awake {
 }
 
 impl Awake {
-    pub fn new() -> Awake {
+    pub fn wake() -> Awake {
         let set = wait(async {
             let session = Connection::session().await.ok()?;
             let was_on = Awake::read(&session).await?;
@@ -525,19 +696,32 @@ impl Awake {
     }
 
     async fn properties(session: &Connection) -> Option<Proxy<'static>> {
-        Proxy::new(session, "org.a11y.Bus", "/org/a11y/bus", "org.freedesktop.DBus.Properties").await.ok()
+        Proxy::new(
+            session,
+            "org.a11y.Bus",
+            "/org/a11y/bus",
+            "org.freedesktop.DBus.Properties",
+        )
+        .await
+        .ok()
     }
 
     async fn read(session: &Connection) -> Option<bool> {
         let proxy = Awake::properties(session).await?;
-        let value: OwnedValue = proxy.call("Get", &("org.a11y.Status", "IsEnabled")).await.ok()?;
+        let value: OwnedValue = proxy
+            .call("Get", &("org.a11y.Status", "IsEnabled"))
+            .await
+            .ok()?;
         bool::try_from(value).ok()
     }
 
     async fn write(session: &Connection, on: bool) -> Option<()> {
         let proxy = Awake::properties(session).await?;
         let value = zbus::zvariant::Value::from(on);
-        proxy.call::<_, _, ()>("Set", &("org.a11y.Status", "IsEnabled", value)).await.ok()
+        proxy
+            .call::<_, _, ()>("Set", &("org.a11y.Status", "IsEnabled", value))
+            .await
+            .ok()
     }
 }
 
@@ -560,7 +744,10 @@ mod tests {
     #[test]
     fn picks_the_plain_press() {
         assert_eq!(pick(&["showContextMenu", "Press"]), Some(1));
-        assert_eq!(pick(&["menu.popup", "clipboard.paste", "activate"]), Some(2));
+        assert_eq!(
+            pick(&["menu.popup", "clipboard.paste", "activate"]),
+            Some(2)
+        );
         assert_eq!(pick(&["click ancestor", "jump"]), Some(1));
         assert_eq!(pick(&["expand or contract"]), Some(0));
         assert_eq!(pick(&[]), None);
@@ -568,8 +755,13 @@ mod tests {
 
     #[test]
     fn handles_survive_the_round_trip() {
-        let path = ObjectPath::try_from("/org/a11y/atspi/accessible/12").unwrap().into();
-        let node = Node { bus: ":1.7".into(), path };
+        let path = ObjectPath::try_from("/org/a11y/atspi/accessible/12")
+            .unwrap()
+            .into();
+        let node = Node {
+            bus: ":1.7".into(),
+            path,
+        };
         assert_eq!(Node::from_handle(&node.handle()), Some(node));
         assert_eq!(Node::from_handle(&Handle("nonsense".into())), None);
     }

@@ -1,0 +1,62 @@
+window.freefall { background: transparent; }
+
+.card {
+  background-color: #15171C;
+  color: #F2F3F5;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 16px;
+  padding: 14px;
+  font-size: 14px;
+}
+.card.pill { border-radius: 22px; padding: 7px 8px 7px 14px; }
+
+.card label { color: #F2F3F5; }
+.card .quiet { color: #A3A9B5; font-size: 12px; }
+.card .brand { font-weight: bold; }
+
+.dot { min-width: 10px; min-height: 10px; border-radius: 5px; background-color: #FF7246; }
+.dot.working { background-color: #5E9BFF; }
+.dot.asking { background-color: #F2A600; }
+.dot.ok { background-color: #1FA971; }
+.dot.failed { background-color: #E3365A; }
+
+.card entry {
+  background-image: none;
+  background-color: #23262E;
+  color: #F2F3F5;
+  caret-color: #FF7246;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 10px;
+  box-shadow: none;
+  padding: 8px 12px;
+}
+.card entry:focus { border-color: #FF7246; }
+
+.card button {
+  background-image: none;
+  background-color: #2C303A;
+  color: #F2F3F5;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 10px;
+  box-shadow: none;
+  text-shadow: none;
+  padding: 5px 12px;
+}
+.card button:hover { background-color: #3A3F4C; }
+.card button:focus { border-color: #5E9BFF; }
+.card button.primary { background-color: #FF7246; color: #15171C; border-color: transparent; }
+.card button.primary label { color: #15171C; font-weight: bold; }
+.card button.primary:hover { background-color: #FF8A63; }
+.card button.stop { color: #FF8FA3; }
+.card button.stop label { color: #FF8FA3; font-weight: bold; }
+.card button.flat { background-color: transparent; border-color: transparent; padding: 3px 8px; }
+.card button.flat:hover { background-color: #2C303A; }
+.card combobox button { padding: 2px 10px; font-size: 12px; }
+
+.card .you { color: #A3A9B5; }
+.card .said { color: #F2F3F5; }
+.card .step { color: #A3A9B5; font-size: 12px; }
+.card .problem { color: #FF8FA3; }
+.card .notice { background-color: #23262E; border-radius: 12px; padding: 10px 12px; }
+.card .notice.asking { border: 1px solid #F2A600; }
+.card scrolledwindow, .card viewport, .card .log { background-color: transparent; border: none; }

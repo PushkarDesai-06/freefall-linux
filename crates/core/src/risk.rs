@@ -5,9 +5,31 @@
 //! when the name says something that cannot be taken back.
 
 const RISKY: [&str; 25] = [
-    "send", "delete", "remove", "erase", "trash", "discard", "wipe", "uninstall", "pay", "buy", "purchase", "order",
-    "checkout", "subscribe", "donate", "transfer", "withdraw", "submit", "post", "publish", "authorize", "approve",
-    "shutdown", "reboot", "overwrite",
+    "send",
+    "delete",
+    "remove",
+    "erase",
+    "trash",
+    "discard",
+    "wipe",
+    "uninstall",
+    "pay",
+    "buy",
+    "purchase",
+    "order",
+    "checkout",
+    "subscribe",
+    "donate",
+    "transfer",
+    "withdraw",
+    "submit",
+    "post",
+    "publish",
+    "authorize",
+    "approve",
+    "shutdown",
+    "reboot",
+    "overwrite",
 ];
 
 /// Names where one of those words is harmless.
@@ -18,7 +40,10 @@ pub fn is_risky(name: &str) -> bool {
     if ORDINARY.iter().any(|o| name.contains(o)) {
         return false;
     }
-    name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).take(6).any(|w| RISKY.contains(&w))
+    name.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .take(6)
+        .any(|w| RISKY.contains(&w))
 }
 
 #[cfg(test)]
@@ -27,10 +52,28 @@ mod tests {
 
     #[test]
     fn names_that_cannot_be_taken_back() {
-        for name in ["Send", "Send message (Ctrl+Enter)", "Delete", "Pay $12.00", "Buy now", "Place order", "Move to trash"] {
+        for name in [
+            "Send",
+            "Send message (Ctrl+Enter)",
+            "Delete",
+            "Pay $12.00",
+            "Buy now",
+            "Place order",
+            "Move to trash",
+        ] {
             assert!(is_risky(name), "{name}");
         }
-        for name in ["Save", "Cancel", "Search", "Sender", "Sign in", "Order by date", "Compose", "", "Next"] {
+        for name in [
+            "Save",
+            "Cancel",
+            "Search",
+            "Sender",
+            "Sign in",
+            "Order by date",
+            "Compose",
+            "",
+            "Next",
+        ] {
             assert!(!is_risky(name), "{name}");
         }
     }

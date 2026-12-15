@@ -6,15 +6,87 @@ use xkbcommon::xkb;
 
 /// Evdev key codes on a US keyboard. XKB key codes are 8 higher.
 const CODES: [(&str, u32); 82] = [
-    ("escape", 1), ("1", 2), ("2", 3), ("3", 4), ("4", 5), ("5", 6), ("6", 7), ("7", 8), ("8", 9), ("9", 10), ("0", 11),
-    ("-", 12), ("=", 13), ("backspace", 14), ("tab", 15), ("q", 16), ("w", 17), ("e", 18), ("r", 19), ("t", 20),
-    ("y", 21), ("u", 22), ("i", 23), ("o", 24), ("p", 25), ("[", 26), ("]", 27), ("return", 28), ("ctrl", 29),
-    ("a", 30), ("s", 31), ("d", 32), ("f", 33), ("g", 34), ("h", 35), ("j", 36), ("k", 37), ("l", 38), (";", 39),
-    ("'", 40), ("`", 41), ("shift", 42), ("\\", 43), ("z", 44), ("x", 45), ("c", 46), ("v", 47), ("b", 48), ("n", 49),
-    ("m", 50), (",", 51), (".", 52), ("/", 53), ("alt", 56), ("space", 57), ("f1", 59), ("f2", 60), ("f3", 61),
-    ("f4", 62), ("f5", 63), ("f6", 64), ("f7", 65), ("f8", 66), ("f9", 67), ("f10", 68), ("f11", 87), ("f12", 88),
-    ("print", 99), ("home", 102), ("up", 103), ("pageup", 104), ("left", 105), ("right", 106), ("end", 107),
-    ("down", 108), ("pagedown", 109), ("insert", 110), ("delete", 111), ("super", 125), ("menu", 127), ("ro", 89),
+    ("escape", 1),
+    ("1", 2),
+    ("2", 3),
+    ("3", 4),
+    ("4", 5),
+    ("5", 6),
+    ("6", 7),
+    ("7", 8),
+    ("8", 9),
+    ("9", 10),
+    ("0", 11),
+    ("-", 12),
+    ("=", 13),
+    ("backspace", 14),
+    ("tab", 15),
+    ("q", 16),
+    ("w", 17),
+    ("e", 18),
+    ("r", 19),
+    ("t", 20),
+    ("y", 21),
+    ("u", 22),
+    ("i", 23),
+    ("o", 24),
+    ("p", 25),
+    ("[", 26),
+    ("]", 27),
+    ("return", 28),
+    ("ctrl", 29),
+    ("a", 30),
+    ("s", 31),
+    ("d", 32),
+    ("f", 33),
+    ("g", 34),
+    ("h", 35),
+    ("j", 36),
+    ("k", 37),
+    ("l", 38),
+    (";", 39),
+    ("'", 40),
+    ("`", 41),
+    ("shift", 42),
+    ("\\", 43),
+    ("z", 44),
+    ("x", 45),
+    ("c", 46),
+    ("v", 47),
+    ("b", 48),
+    ("n", 49),
+    ("m", 50),
+    (",", 51),
+    (".", 52),
+    ("/", 53),
+    ("alt", 56),
+    ("space", 57),
+    ("f1", 59),
+    ("f2", 60),
+    ("f3", 61),
+    ("f4", 62),
+    ("f5", 63),
+    ("f6", 64),
+    ("f7", 65),
+    ("f8", 66),
+    ("f9", 67),
+    ("f10", 68),
+    ("f11", 87),
+    ("f12", 88),
+    ("print", 99),
+    ("home", 102),
+    ("up", 103),
+    ("pageup", 104),
+    ("left", 105),
+    ("right", 106),
+    ("end", 107),
+    ("down", 108),
+    ("pagedown", 109),
+    ("insert", 110),
+    ("delete", 111),
+    ("super", 125),
+    ("menu", 127),
+    ("ro", 89),
     ("102nd", 86),
 ];
 
@@ -22,7 +94,10 @@ const SHIFTED: &str = "~!@#$%^&*()_+{}|:\"<>?";
 const UNSHIFTED: &str = r"`1234567890-=[]\;',./";
 
 pub fn evdev(key: &str) -> Option<u32> {
-    CODES.iter().find(|(name, _)| *name == key).map(|(_, code)| *code)
+    CODES
+        .iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, code)| *code)
 }
 
 /// The US key for an ASCII character, and whether it needs Shift.
@@ -40,7 +115,9 @@ pub fn us_key(c: char) -> Option<(u32, bool)> {
         return evdev(&UNSHIFTED[i..i + 1]).map(|code| (code, true));
     }
     let lower = c.to_ascii_lowercase();
-    (c.is_ascii() && !c.is_ascii_control()).then(|| evdev(lower.encode_utf8(&mut [0; 4])))?.map(|code| (code, lower != c))
+    (c.is_ascii() && !c.is_ascii_control())
+        .then(|| evdev(lower.encode_utf8(&mut [0; 4])))?
+        .map(|code| (code, lower != c))
 }
 
 pub const SHIFT: u32 = 1;
@@ -60,12 +137,18 @@ pub fn modifier(key: &str) -> Option<u32> {
 }
 
 pub fn modifier_names(mask: u32) -> String {
-    [(SHIFT, "SHIFT"), (CTRL, "CTRL"), (ALT, "ALT"), (SUPER, "SUPER"), (ALTGR, "MOD5")]
-        .iter()
-        .filter(|(bit, _)| mask & bit != 0)
-        .map(|(_, name)| *name)
-        .collect::<Vec<_>>()
-        .join(" ")
+    [
+        (SHIFT, "SHIFT"),
+        (CTRL, "CTRL"),
+        (ALT, "ALT"),
+        (SUPER, "SUPER"),
+        (ALTGR, "MOD5"),
+    ]
+    .iter()
+    .filter(|(bit, _)| mask & bit != 0)
+    .map(|(_, name)| *name)
+    .collect::<Vec<_>>()
+    .join(" ")
 }
 
 /// Which key types which character on the layout in use.
@@ -81,7 +164,9 @@ impl Layout {
             let (code, shift) = us_key(c)?;
             Some((c, (code + 8, if shift { SHIFT } else { 0 })))
         });
-        Layout { chars: chars.collect() }
+        Layout {
+            chars: chars.collect(),
+        }
     }
 
     pub fn from_keymap(text: &str, group: u32) -> Option<Layout> {
@@ -97,7 +182,9 @@ impl Layout {
             let mut state = xkb::State::new(&keymap);
             state.update_mask(mods, 0, 0, 0, 0, group);
             for code in keymap.min_keycode().raw()..=keymap.max_keycode().raw().min(255) {
-                if let Some(c) = char::from_u32(state.key_get_utf32(code.into())).filter(|c| !c.is_control()) {
+                if let Some(c) =
+                    char::from_u32(state.key_get_utf32(code.into())).filter(|c| !c.is_control())
+                {
                     chars.entry(c).or_insert((code, mods));
                 }
             }
@@ -115,11 +202,25 @@ impl Layout {
     /// A shortcut as one stroke: its last plain key with everything else held.
     pub fn combo(&self, keys: &[String]) -> Option<(u32, u32)> {
         let (key, held) = match keys.iter().rposition(|k| modifier(k).is_none()) {
-            Some(i) => (&keys[i], keys.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, k)| k).collect::<Vec<_>>()),
+            Some(i) => (
+                &keys[i],
+                keys.iter()
+                    .enumerate()
+                    .filter(|(j, _)| *j != i)
+                    .map(|(_, k)| k)
+                    .collect::<Vec<_>>(),
+            ),
             None => (keys.last()?, keys.iter().take(keys.len() - 1).collect()),
         };
-        let mask = held.iter().map(|k| modifier(k)).try_fold(0, |mask, m| m.map(|m| mask | m))?;
-        let on_layout = key.chars().next().filter(|_| key.chars().count() == 1).and_then(|c| self.char(c));
+        let mask = held
+            .iter()
+            .map(|k| modifier(k))
+            .try_fold(0, |mask, m| m.map(|m| mask | m))?;
+        let on_layout = key
+            .chars()
+            .next()
+            .filter(|_| key.chars().count() == 1)
+            .and_then(|c| self.char(c));
         match on_layout {
             Some((code, extra)) => Some((code, mask | extra)),
             None => evdev(key).map(|code| (code + 8, mask)),
@@ -167,10 +268,32 @@ mod tests {
 
     #[test]
     fn every_key_the_brain_can_send_has_a_code() {
-        let mut names: Vec<String> = "abcdefghijklmnopqrstuvwxyz0123456789=-[]';\\,/.`".chars().map(String::from).collect();
+        let mut names: Vec<String> = "abcdefghijklmnopqrstuvwxyz0123456789=-[]';\\,/.`"
+            .chars()
+            .map(String::from)
+            .collect();
         names.extend(freefall_core::lines::MODIFIERS.map(String::from));
-        for name in ["return", "tab", "space", "backspace", "delete", "escape", "insert", "home", "end", "pageup",
-                     "pagedown", "left", "right", "up", "down", "menu", "print", "f1", "f12"] {
+        for name in [
+            "return",
+            "tab",
+            "space",
+            "backspace",
+            "delete",
+            "escape",
+            "insert",
+            "home",
+            "end",
+            "pageup",
+            "pagedown",
+            "left",
+            "right",
+            "up",
+            "down",
+            "menu",
+            "print",
+            "f1",
+            "f12",
+        ] {
             names.push(name.into());
         }
         for name in names {
@@ -195,13 +318,24 @@ mod tests {
     #[test]
     fn other_layouts_find_their_own_keys() {
         let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-        let keymap =
-            xkb::Keymap::new_from_names(&context, "", "", "de", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS).unwrap();
+        let keymap = xkb::Keymap::new_from_names(
+            &context,
+            "",
+            "",
+            "de",
+            "",
+            None,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .unwrap();
         let de = Layout::from_keymap(&keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1), 0).unwrap();
         assert_eq!(de.char('z'), Some((evdev("y").unwrap() + 8, 0)));
         assert_eq!(de.char('ö'), Some((evdev(";").unwrap() + 8, 0)));
         assert_eq!(de.char('@'), Some((evdev("q").unwrap() + 8, ALTGR)));
-        assert_eq!(de.combo(&keys("ctrl+z")), Some((evdev("y").unwrap() + 8, CTRL)));
+        assert_eq!(
+            de.combo(&keys("ctrl+z")),
+            Some((evdev("y").unwrap() + 8, CTRL))
+        );
     }
 
     #[test]

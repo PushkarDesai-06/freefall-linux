@@ -105,7 +105,8 @@ def describe_command(cmd: "Command") -> str:
     """The line plus what an element id stands for, for the confirmation pill
     and logs: `press #12 (button "Send")`."""
     what = element_text(cmd)
-    return f"{cmd.raw} ({what})" if what else cmd.raw
+    line = format_command(cmd)
+    return f"{line} ({what})" if what else line
 
 
 @dataclass

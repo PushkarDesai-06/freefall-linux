@@ -1,0 +1,161 @@
+//! `freefall doctor`: what works on this computer and what to do about the rest.
+
+use std::process::Command;
+
+use freefall_core::abort::Abort;
+use serde_json::Value;
+
+use crate::brain;
+use crate::linux::access::Access;
+use crate::linux::hypr::Hypr;
+use crate::linux::monitor::Monitor;
+use crate::linux::wayland::Wayland;
+
+struct Check {
+    name: &'static str,
+    /// Err: what is wrong and how to put it right.
+    result: Result<String, String>,
+    needed: bool,
+}
+
+fn yes(ok: bool, good: &str, bad: &str) -> Result<String, String> {
+    if ok { Ok(good.into()) } else { Err(bad.into()) }
+}
+
+fn desktop() -> Vec<Check> {
+    let hypr = Hypr::connect();
+    let lua = hypr.and_then(|h| {
+        yes(
+            h.uses_lua(),
+            "0.56 or newer, Lua",
+            "needs 0.56 or newer with a Lua configuration",
+        )
+    });
+    let wayland = Wayland::connect();
+    let (windows, drive) = match &wayland {
+        Ok(w) => (
+            yes(
+                w.can_capture_windows(),
+                "ok",
+                "this compositor cannot picture single windows",
+            ),
+            yes(
+                w.can_drive(),
+                "ok",
+                "this compositor has no virtual mouse or keyboard, so Drive mode is off",
+            ),
+        ),
+        Err(e) => (Err(e.clone()), Err(e.clone())),
+    };
+    let hides = std::env::var_os("NO_AT_BRIDGE").is_some_and(|v| v == "1");
+    let names = yes(
+        !hides,
+        "ok",
+        "NO_AT_BRIDGE=1 is set: GTK 3 apps started with it hide their buttons from Freefall",
+    );
+    let input = yes(
+        Monitor::watch(Abort::default(), false).works(),
+        "ok",
+        "add yourself to the \"input\" group and log in again: sudo usermod -aG input $USER",
+    );
+    vec![
+        Check {
+            name: "Hyprland",
+            result: lua,
+            needed: true,
+        },
+        Check {
+            name: "Pictures of the screen",
+            result: wayland.map(|_| "ok".into()),
+            needed: true,
+        },
+        Check {
+            name: "Pictures of one app",
+            result: windows,
+            needed: false,
+        },
+        Check {
+            name: "Mouse and keyboard for Drive",
+            result: drive,
+            needed: false,
+        },
+        Check {
+            name: "Reading buttons and fields",
+            result: Access::connect().map(|_| "ok".into()),
+            needed: false,
+        },
+        Check {
+            name: "Buttons of GTK 3 apps",
+            result: names,
+            needed: false,
+        },
+        Check {
+            name: "Esc twice to stop",
+            result: input,
+            needed: true,
+        },
+    ]
+}
+
+fn accounts() -> Vec<Check> {
+    let report = brain::program().and_then(|program| {
+        let out = Command::new(program)
+            .args(["doctor", "--json"])
+            .output()
+            .map_err(|e| format!("cannot run it: {e}"))?;
+        serde_json::from_slice::<Value>(&out.stdout).map_err(|_| {
+            String::from_utf8_lossy(&out.stderr)
+                .lines()
+                .last()
+                .unwrap_or("no answer")
+                .to_string()
+        })
+    });
+    let report = match report {
+        Ok(report) => report,
+        Err(e) => {
+            return vec![Check {
+                name: "Brain",
+                result: Err(e),
+                needed: true,
+            }];
+        }
+    };
+    let mut checks = vec![Check {
+        name: "Brain",
+        result: Ok(report["version"].as_str().unwrap_or("installed").into()),
+        needed: true,
+    }];
+    for account in report["accounts"].as_array().into_iter().flatten() {
+        let text = |key: &str| account[key].as_str().unwrap_or_default().to_string();
+        let name = if account["name"] == "codex" {
+            "Codex sign-in"
+        } else {
+            "Claude Code sign-in"
+        };
+        let result = if account["ok"] == true {
+            Ok(text("status"))
+        } else {
+            Err(format!("{} {}", text("status"), text("hint")))
+        };
+        checks.push(Check {
+            name,
+            result,
+            needed: false,
+        });
+    }
+    checks
+}
+
+/// True when Freefall can work.
+pub fn run() -> bool {
+    let checks: Vec<Check> = desktop().into_iter().chain(accounts()).collect();
+    for check in &checks {
+        match &check.result {
+            Ok(text) => println!("  ok    {}: {text}", check.name),
+            Err(text) if check.needed => println!("  NO    {}: {}", check.name, text.trim()),
+            Err(text) => println!("  --    {}: {}", check.name, text.trim()),
+        }
+    }
+    checks.iter().all(|c| !c.needed || c.result.is_ok())
+}

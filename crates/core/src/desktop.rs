@@ -19,7 +19,12 @@ impl Rect {
 
     pub fn union(self, o: Rect) -> Rect {
         let (x, y) = (self.x.min(o.x), self.y.min(o.y));
-        Rect { x, y, w: (self.x + self.w).max(o.x + o.w) - x, h: (self.y + self.h).max(o.y + o.h) - y }
+        Rect {
+            x,
+            y,
+            w: (self.x + self.w).max(o.x + o.w) - x,
+            h: (self.y + self.h).max(o.y + o.h) - y,
+        }
     }
 }
 
@@ -110,12 +115,22 @@ pub trait Desktop {
     fn element_at(&mut self, window: &Window, x: f64, y: f64) -> Result<Option<Element>, String>;
     /// The element as it is now, or None when it is gone.
     fn reread(&mut self, window: &Window, handle: &Handle) -> Result<Option<Element>, String>;
-    fn act(&mut self, window: &Window, element: &Element, action: &ElementAction) -> Result<&'static str, String>;
+    fn act(
+        &mut self,
+        window: &Window,
+        element: &Element,
+        action: &ElementAction,
+    ) -> Result<&'static str, String>;
 
     /// Would the desktop itself take this shortcut?
     fn takes_shortcut(&mut self, keys: &[String]) -> bool;
     /// Keys for one window, whichever window has the focus.
-    fn press_in(&mut self, window: &Window, keys: &[String], times: u32) -> Result<&'static str, String>;
+    fn press_in(
+        &mut self,
+        window: &Window,
+        keys: &[String],
+        times: u32,
+    ) -> Result<&'static str, String>;
     fn type_in(&mut self, window: &Window, text: &str) -> Result<&'static str, String>;
 
     /// Real pointer and keyboard input (Drive mode).

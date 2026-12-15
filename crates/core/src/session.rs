@@ -16,6 +16,7 @@ use crate::privacy::{self, Scope, Table};
 use crate::protocol::*;
 use crate::risk;
 use crate::transport::{Incoming, Transport};
+use crate::words;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -41,20 +42,39 @@ pub enum Update {
     Status(String),
     Say(String),
     Note(String),
-    Step { line: String, result: Result<String, String> },
-    Ask { id: String, question: String, seconds: f64 },
-    AskOver { id: String },
+    /// `target`: the name of the button or field it was aimed at, when known.
+    Step {
+        line: String,
+        target: Option<String>,
+        result: Result<String, String>,
+    },
+    Ask {
+        id: String,
+        question: String,
+        seconds: f64,
+    },
+    AskOver {
+        id: String,
+    },
     Ink(Ink),
     /// Where the agent is acting, in desktop points.
-    Agent { x: f64, y: f64 },
+    Agent {
+        x: f64,
+        y: f64,
+    },
     Error(String),
-    Finished { ok: bool, summary: String },
+    Finished {
+        ok: bool,
+        summary: String,
+    },
 }
 
 const KEEP_FRAMES: usize = 4096;
 const KEEP_TABLES: usize = 16;
 const FRAME_EVERY: Duration = Duration::from_millis(250);
 const FRAME_AFTER_STEP: Duration = Duration::from_millis(120);
+/// How long the marker of a background click shows.
+pub const MARKER: Duration = Duration::from_millis(260);
 const HEARTBEAT: Duration = Duration::from_millis(900);
 const TABLE_EVERY: Duration = Duration::from_millis(700);
 const CAPTURE_PATIENCE: Duration = Duration::from_secs(6);
@@ -62,8 +82,15 @@ const CAPTURE_PATIENCE: Duration = Duration::from_secs(6);
 const LOCAL_ASK: Duration = Duration::from_secs(25);
 
 enum Pending {
-    Wait { id: String, until: Instant },
-    Ask { id: String, command: WireCommand, until: Instant },
+    Wait {
+        id: String,
+        until: Instant,
+    },
+    Ask {
+        id: String,
+        command: WireCommand,
+        until: Instant,
+    },
 }
 
 enum Outcome {
@@ -88,6 +115,8 @@ pub struct Session<T: Transport, D: Desktop> {
     last_jpeg: Vec<u8>,
     last_sent: Option<Instant>,
     next_capture: Instant,
+    /// The agent's marker is on screen until then: no pictures of it.
+    quiet_until: Instant,
     capture_failing: Option<(Instant, String)>,
     tables: VecDeque<Table>,
     table_serial: u32,
@@ -110,7 +139,13 @@ pub struct Session<T: Transport, D: Desktop> {
 
 impl<T: Transport, D: Desktop> Session<T, D> {
     /// Send `session.create` and wait for the brain to accept it.
-    pub fn open(cfg: Config, transport: T, desktop: D, abort: Abort, timeout: Duration) -> Result<Self, String> {
+    pub fn open(
+        cfg: Config,
+        transport: T,
+        desktop: D,
+        abort: Abort,
+        timeout: Duration,
+    ) -> Result<Self, String> {
         let now = Instant::now();
         let mut s = Session {
             cfg,
@@ -125,6 +160,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             last_jpeg: Vec::new(),
             last_sent: None,
             next_capture: now,
+            quiet_until: now,
             capture_failing: None,
             tables: VecDeque::new(),
             table_serial: 0,
@@ -157,8 +193,15 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             modes: vec![s.cfg.mode],
             mode: s.cfg.mode,
             input_backend: s.desktop.name().into(),
-            capabilities: target_app.iter().map(|_| AX_ELEMENTS_CAPABILITY.to_string()).collect(),
-            capture: if target_app.is_some() { "app" } else { "screen" },
+            capabilities: target_app
+                .iter()
+                .map(|_| AX_ELEMENTS_CAPABILITY.to_string())
+                .collect(),
+            capture: if target_app.is_some() {
+                "app"
+            } else {
+                "screen"
+            },
             target_app,
             drive_consent: s.cfg.drive_consent,
             confirmations: s.cfg.confirmations,
@@ -200,7 +243,15 @@ impl<T: Transport, D: Desktop> Session<T, D> {
 
     // ------------------------------------------------------------- requests
 
+    /// The display to look at from the next request on.
+    pub fn look_at(&mut self, shown: u32) {
+        if let Scope::Screen { display } = &mut self.cfg.scope {
+            *display = shown;
+        }
+    }
+
     /// Start a task. The brain sees a fresh frame before it reads the text.
+    /// The caller clears the abort flag when the user asks.
     pub fn ask(&mut self, text: &str) -> Result<(), String> {
         if self.running {
             return Err("still working on the last request".into());
@@ -212,7 +263,6 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         if self.settling {
             return Err("the brain is still stopping the last task".into());
         }
-        self.abort.clear();
         self.approved.clear();
         self.tables.clear();
         self.last_table = None;
@@ -228,8 +278,11 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             self.desktop.focus(&window)?;
         }
         self.last_jpeg.clear();
+        self.quiet_until = Instant::now();
         self.capture()?;
         self.send_state()?;
+        // Stop may have been pressed while this was getting ready.
+        self.abort.check()?;
         self.running = true;
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
@@ -238,7 +291,10 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         let active = self.desktop.active();
         let windows = self.desktop.windows();
         let allowed = |w: &&Window| self.cfg.scope.allows(w);
-        let active = windows.iter().filter(allowed).find(|w| Some(w.id) == active);
+        let active = windows
+            .iter()
+            .filter(allowed)
+            .find(|w| Some(w.id) == active);
         let fallback = || match &self.cfg.scope {
             Scope::App { process, .. } => {
                 let (group, _) = privacy::app_windows(&windows, *process, None)?;
@@ -251,7 +307,9 @@ impl<T: Transport, D: Desktop> Session<T, D> {
 
     pub fn answer(&mut self, ask: &str, approved: bool) -> Result<(), String> {
         if matches!(&self.pending, Some(Pending::Ask { id, .. }) if id == ask) {
-            let Some(Pending::Ask { command, .. }) = self.pending.take() else { unreachable!() };
+            let Some(Pending::Ask { command, .. }) = self.pending.take() else {
+                unreachable!()
+            };
             self.updates.push(Update::AskOver { id: ask.into() });
             if approved {
                 self.approved.insert(command.cmd_id.clone());
@@ -260,13 +318,21 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             }
             return self.finish_command(&command, Err("not_confirmed: the user said no".into()));
         }
-        let Some(i) = self.open_asks.iter().position(|(id, _)| id == ask) else { return Ok(()) };
+        let Some(i) = self.open_asks.iter().position(|(id, _)| id == ask) else {
+            return Ok(());
+        };
         let (id, cmd_id) = self.open_asks.remove(i);
         if approved && let Some(cmd_id) = cmd_id {
             self.approved.insert(cmd_id);
         }
         self.updates.push(Update::AskOver { id: id.clone() });
-        self.send(ev::CONFIRM_REPLY, &ConfirmReply { confirm_id: id, approved })
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: id,
+                approved,
+            },
+        )
     }
 
     /// Stop the task now and let go of everything.
@@ -284,14 +350,24 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             Some(Pending::Ask { command, .. }) => Some(command.cmd_id),
             None => None,
         };
-        let cmd_ids = waiting.into_iter().chain(self.queue.drain(..).map(|c| c.cmd_id)).collect();
+        let cmd_ids = waiting
+            .into_iter()
+            .chain(self.queue.drain(..).map(|c| c.cmd_id))
+            .collect();
         self.settling = true;
         let summary = match reason {
             StopReason::UserInput => "Stopped because you took over",
             StopReason::Escape => "Stopped",
         };
         self.finished(false, summary.into());
-        self.send(ev::INPUT_NACK, &InputNack { scope, cmd_ids, released })
+        self.send(
+            ev::INPUT_NACK,
+            &InputNack {
+                scope,
+                cmd_ids,
+                released,
+            },
+        )
     }
 
     fn finished(&mut self, ok: bool, summary: String) {
@@ -314,12 +390,13 @@ impl<T: Transport, D: Desktop> Session<T, D> {
     /// One round: take what the brain sent, then do what is due.
     pub fn step(&mut self, timeout: Duration) -> Result<(), String> {
         self.receive(timeout)?;
-        if let Some(reason) = self.abort.reason() {
+        if self.running
+            && let Some(reason) = self.abort.reason()
+        {
             self.stop(reason)?;
-            self.abort.clear();
         }
         self.run_timers()?;
-        if self.running && Instant::now() >= self.next_capture {
+        if self.running && Instant::now() >= self.next_capture.max(self.quiet_until) {
             self.keep_watching()?;
         }
         Ok(())
@@ -329,7 +406,9 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         let now = Instant::now();
         match &self.pending {
             Some(Pending::Wait { until, .. }) if now >= *until => {
-                let Some(Pending::Wait { id, .. }) = self.pending.take() else { unreachable!() };
+                let Some(Pending::Wait { id, .. }) = self.pending.take() else {
+                    unreachable!()
+                };
                 self.reply(&id, &Ok(json!({ "via": "noop" })))?;
                 self.run_queue()
             }
@@ -349,8 +428,15 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             }
             Err(why) => {
                 self.next_capture = Instant::now() + FRAME_EVERY;
-                let since = self.capture_failing.get_or_insert_with(|| (Instant::now(), why.clone())).0;
-                let app_gone = self.cfg.scope.app().is_some_and(|(p, _)| !self.desktop.running(p));
+                let since = self
+                    .capture_failing
+                    .get_or_insert_with(|| (Instant::now(), why.clone()))
+                    .0;
+                let app_gone = self
+                    .cfg
+                    .scope
+                    .app()
+                    .is_some_and(|(p, _)| !self.desktop.running(p));
                 if app_gone || since.elapsed() > CAPTURE_PATIENCE {
                     self.updates.push(Update::Error(why));
                     self.stop(StopReason::Escape)?;
@@ -363,8 +449,12 @@ impl<T: Transport, D: Desktop> Session<T, D> {
     fn receive(&mut self, timeout: Duration) -> Result<(), String> {
         let text = match self.transport.recv(timeout)? {
             None => return Ok(()),
-            Some(Incoming::Closed(why)) if why.is_empty() => return Err("the brain closed the connection".into()),
-            Some(Incoming::Closed(why)) => return Err(format!("the brain closed the connection: {why}")),
+            Some(Incoming::Closed(why)) if why.is_empty() => {
+                return Err("the brain closed the connection".into());
+            }
+            Some(Incoming::Closed(why)) => {
+                return Err(format!("the brain closed the connection: {why}"));
+            }
             Some(Incoming::Text(t)) => t,
         };
         match BrainEvent::parse(&text)? {
@@ -376,11 +466,18 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             }
             BrainEvent::ConfirmRequest(r) => {
                 if !self.running || self.abort.reason().is_some() {
-                    return self.send(ev::CONFIRM_REPLY, &ConfirmReply { confirm_id: r.confirm_id, approved: false });
+                    return self.send(
+                        ev::CONFIRM_REPLY,
+                        &ConfirmReply {
+                            confirm_id: r.confirm_id,
+                            approved: false,
+                        },
+                    );
                 }
+                let question = self.question(&r.summary);
                 self.updates.push(Update::Ask {
                     id: r.confirm_id.clone(),
-                    question: r.summary,
+                    question,
                     seconds: r.countdown_s,
                 });
                 self.open_asks.push((r.confirm_id, r.cmd_id));
@@ -396,6 +493,29 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             BrainEvent::Report => {}
         }
         Ok(())
+    }
+
+    /// What the user is asked, with the name of what a click would hit.
+    fn question(&mut self, summary: &str) -> String {
+        let (line, note) = words::split_note(summary);
+        let hit = match lines::parse(line) {
+            Ok(Line::Click { x, y, .. }) => self.name_at(x, y),
+            _ => None,
+        };
+        match hit {
+            Some(name) => format!("press “{name}”"),
+            None => words::describe(line, words::quoted(note)),
+        }
+    }
+
+    fn name_at(&mut self, x: i64, y: i64) -> Option<String> {
+        let mapping = self.frames.back()?.1.clone();
+        let (x, y) = mapping.to_desktop(x, y).ok()?;
+        let window = self
+            .window_at(&mapping, x, y)
+            .filter(|w| self.cfg.scope.allows(w))?;
+        let element = self.desktop.element_at(&window, x, y).ok()??;
+        (!element.name.is_empty()).then(|| element.name.chars().take(80).collect())
     }
 
     fn label(&mut self, label: String) {
@@ -430,7 +550,11 @@ impl<T: Transport, D: Desktop> Session<T, D> {
     fn capture(&mut self) -> Result<(), String> {
         let began = Instant::now();
         let windows = self.desktop.windows();
-        let hidden_aim = || windows.iter().find(|w| Some(w.id) == self.aim && !w.visible);
+        let hidden_aim = || {
+            windows
+                .iter()
+                .find(|w| Some(w.id) == self.aim && !w.visible)
+        };
         let (frame, mapping, display) = match &self.cfg.scope {
             Scope::App { process, name } => {
                 if !self.desktop.running(*process) {
@@ -442,16 +566,24 @@ impl<T: Transport, D: Desktop> Session<T, D> {
                 if !self.desktop.running(*process) {
                     return Err(format!("{name} was closed"));
                 }
-                (frame, Some((group.iter().map(|w| (w.id, w.rect)).collect(), region)), group[0].display)
+                (
+                    frame,
+                    Some((group.iter().map(|w| (w.id, w.rect)).collect(), region)),
+                    group[0].display,
+                )
             }
             // Working in a window the user is not looking at: show that window.
-            Scope::Screen { display } => match hidden_aim().filter(|_| self.cfg.mode == Mode::Background) {
-                Some(w) => {
-                    let frame = self.desktop.capture_windows(std::slice::from_ref(w), w.rect)?;
-                    (frame, Some((vec![(w.id, w.rect)], w.rect)), w.display)
+            Scope::Screen { display } => {
+                match hidden_aim().filter(|_| self.cfg.mode == Mode::Background) {
+                    Some(w) => {
+                        let frame = self
+                            .desktop
+                            .capture_windows(std::slice::from_ref(w), w.rect)?;
+                        (frame, Some((vec![(w.id, w.rect)], w.rect)), w.display)
+                    }
+                    None => (self.desktop.capture_display(*display)?, None, *display),
                 }
-                None => (self.desktop.capture_display(*display)?, None, *display),
-            },
+            }
         };
         let (windows, region) = match mapping {
             Some((windows, region)) => (Some(windows), region),
@@ -459,24 +591,32 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         };
         self.next_capture = Instant::now() + FRAME_EVERY.max(began.elapsed() * 3);
         let same = frame.jpeg == self.last_jpeg;
-        let mapping = Mapping { region, size: frame.size, windows };
+        let mapping = Mapping {
+            region,
+            size: frame.size,
+            windows,
+        };
         let same_place = self.frames.back().is_some_and(|(_, m)| *m == mapping);
         if same && same_place && self.last_sent.is_some_and(|t| t.elapsed() < HEARTBEAT) {
             return Ok(());
         }
         self.seq += 1;
         let seq = self.seq;
-        self.transport.send_binary(media::encode(self.now(), seq, &frame.jpeg))?;
+        self.transport
+            .send_binary(media::encode(self.now(), seq, &frame.jpeg))?;
         let r = mapping.region;
-        self.send(ev::FRAME_META, &FrameMeta {
-            seq,
-            width: frame.size[0],
-            height: frame.size[1],
-            display,
-            scale: frame.size[0] as f64 / r.w,
-            region: [r.x, r.y, r.w, r.h],
-            windows: mapping.windows.as_ref().map(|w| w.len() as u32),
-        })?;
+        self.send(
+            ev::FRAME_META,
+            &FrameMeta {
+                seq,
+                width: frame.size[0],
+                height: frame.size[1],
+                display,
+                scale: frame.size[0] as f64 / r.w,
+                region: [r.x, r.y, r.w, r.h],
+                windows: mapping.windows.as_ref().map(|w| w.len() as u32),
+            },
+        )?;
         self.last_jpeg = frame.jpeg;
         self.last_sent = Some(Instant::now());
         self.frames.push_back((seq, mapping));
@@ -487,19 +627,38 @@ impl<T: Transport, D: Desktop> Session<T, D> {
     }
 
     fn display_rect(&mut self, display: u32) -> Result<Rect, String> {
-        let d = self.desktop.displays().into_iter().find(|d| d.id == display).ok_or("that display is gone")?;
-        Ok(Rect { x: d.origin[0], y: d.origin[1], w: d.width_pt, h: d.height_pt })
+        let d = self
+            .desktop
+            .displays()
+            .into_iter()
+            .find(|d| d.id == display)
+            .ok_or("that display is gone")?;
+        Ok(Rect {
+            x: d.origin[0],
+            y: d.origin[1],
+            w: d.width_pt,
+            h: d.height_pt,
+        })
     }
 
     fn send_table(&mut self, seq: u32) -> Result<(), String> {
-        if self.cfg.scope.app().is_none() || self.last_table.is_some_and(|t| t.elapsed() < TABLE_EVERY) {
+        if self.cfg.scope.app().is_none()
+            || self.last_table.is_some_and(|t| t.elapsed() < TABLE_EVERY)
+        {
             return Ok(());
         }
-        let Some((_, mapping)) = self.frames.back().cloned() else { return Ok(()) };
+        let Some((_, mapping)) = self.frames.back().cloned() else {
+            return Ok(());
+        };
         let shown = mapping.windows.as_ref().and_then(|w| {
-            w.iter().find(|(id, _)| Some(*id) == self.aim).or_else(|| w.first()).map(|(id, _)| *id)
+            w.iter()
+                .find(|(id, _)| Some(*id) == self.aim)
+                .or_else(|| w.first())
+                .map(|(id, _)| *id)
         });
-        let Some(window) = self.window(shown) else { return Ok(()) };
+        let Some(window) = self.window(shown) else {
+            return Ok(());
+        };
         // An app without accessibility still works through the screenshot.
         let elements = self.desktop.elements(&window).unwrap_or_default();
         self.last_table = Some(Instant::now());
@@ -513,29 +672,40 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             last.rows = rows;
             last.window = window;
             let table = last.id.clone();
-            return self.send(ev::AX_ELEMENTS, &AxElements {
-                table,
-                frame_seq: seq,
-                frame: mapping.size,
-                elements: None,
-                truncated: None,
-                unchanged: Some(true),
-            });
+            return self.send(
+                ev::AX_ELEMENTS,
+                &AxElements {
+                    table,
+                    frame_seq: seq,
+                    frame: mapping.size,
+                    elements: None,
+                    truncated: None,
+                    unchanged: Some(true),
+                },
+            );
         }
         self.table_serial += 1;
         let id = format!("t{}", self.table_serial);
-        self.tables.push_back(Table { id: id.clone(), rows, size: mapping.size, window });
+        self.tables.push_back(Table {
+            id: id.clone(),
+            rows,
+            size: mapping.size,
+            window,
+        });
         if self.tables.len() > KEEP_TABLES {
             self.tables.pop_front();
         }
-        self.send(ev::AX_ELEMENTS, &AxElements {
-            table: id,
-            frame_seq: seq,
-            frame: mapping.size,
-            elements: Some(wire),
-            truncated: truncated.then_some(true),
-            unchanged: None,
-        })
+        self.send(
+            ev::AX_ELEMENTS,
+            &AxElements {
+                table: id,
+                frame_seq: seq,
+                frame: mapping.size,
+                elements: Some(wire),
+                truncated: truncated.then_some(true),
+                unchanged: None,
+            },
+        )
     }
 
     fn window(&mut self, id: Option<WindowId>) -> Option<Window> {
@@ -546,7 +716,11 @@ impl<T: Transport, D: Desktop> Session<T, D> {
     /// The app the work is happening in, as the brain should know it. With
     /// "one app only" on, no other app's name is ever sent.
     fn frontmost(&mut self) -> Option<String> {
-        let id = if self.cfg.mode == Mode::Background { self.aim } else { self.desktop.active() };
+        let id = if self.cfg.mode == Mode::Background {
+            self.aim
+        } else {
+            self.desktop.active()
+        };
         let window = self.window(id).filter(|w| self.cfg.scope.allows(w))?;
         if let Some((_, name)) = self.cfg.scope.app() {
             return Some(name.to_string());
@@ -591,18 +765,42 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         Ok(())
     }
 
-    fn finish_command(&mut self, command: &WireCommand, result: Result<Value, String>) -> Result<(), String> {
-        let acted = lines::parse(&command.line).map(|l| l.acts()).unwrap_or(true);
+    fn finish_command(
+        &mut self,
+        command: &WireCommand,
+        result: Result<Value, String>,
+    ) -> Result<(), String> {
+        let acted = lines::parse(&command.line)
+            .map(|l| l.acts())
+            .unwrap_or(true);
         if acted {
             self.updates.push(Update::Step {
                 line: command.line.clone(),
-                result: result.clone().map(|o| o["via"].as_str().unwrap_or_default().to_string()),
+                target: self.target_name(command).or_else(|| {
+                    let title = result.as_ref().ok()?["element"]["title"].as_str()?;
+                    (!title.is_empty()).then(|| title.to_string())
+                }),
+                result: result
+                    .clone()
+                    .map(|o| o["via"].as_str().unwrap_or_default().to_string()),
             });
             // What the step did has to reach the brain before its "ok".
             self.send_state()?;
         }
         self.next_capture = self.next_capture.min(Instant::now() + FRAME_AFTER_STEP);
         self.reply(&command.cmd_id, &result)
+    }
+
+    fn target_name(&self, command: &WireCommand) -> Option<String> {
+        let aimed = command.element.as_ref()?;
+        let table = self.tables.iter().find(|t| t.id == aimed.table)?;
+        let (_, element) = table.rows.iter().find(|(row, _)| row.n == Some(aimed.n))?;
+        let name = if element.name.is_empty() {
+            &element.description
+        } else {
+            &element.name
+        };
+        (!name.is_empty()).then(|| name.clone())
     }
 
     fn reply(&mut self, cmd_id: &str, result: &Result<Value, String>) -> Result<(), String> {
@@ -613,7 +811,12 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             error: result.as_ref().err().cloned(),
             observed: result.as_ref().ok().cloned(),
         };
-        self.send(ev::COMMAND_RESULTS, &CommandResults { results: vec![result] })
+        self.send(
+            ev::COMMAND_RESULTS,
+            &CommandResults {
+                results: vec![result],
+            },
+        )
     }
 
     fn run(&mut self, c: &WireCommand) -> Result<Outcome, String> {
@@ -628,7 +831,9 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         if line.acts() {
             return match self.cfg.mode {
                 Mode::Guide => Err("mode_unavailable: Guide mode never acts".into()),
-                Mode::Drive if !self.cfg.drive_consent => Err("mode_unavailable: no permission to drive".into()),
+                Mode::Drive if !self.cfg.drive_consent => {
+                    Err("mode_unavailable: no permission to drive".into())
+                }
                 Mode::DryRun => self.rehearse(c, &line),
                 Mode::Background | Mode::Drive => self.act(c, &line),
             };
@@ -636,21 +841,35 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         match line {
             Line::Wait { ms } => {
                 let until = Instant::now() + Duration::from_millis(ms);
-                return Ok(Outcome::Later(Pending::Wait { id: c.cmd_id.clone(), until }));
+                return Ok(Outcome::Later(Pending::Wait {
+                    id: c.cmd_id.clone(),
+                    until,
+                }));
             }
             Line::Show(shape) => {
                 let map = self.mapping(c)?;
                 let at = |x, y| map.to_desktop(x, y);
                 let ink = match shape {
-                    Shape::Point { x, y, label } => at(x, y).map(|(x, y)| Ink::Point { x, y, label })?,
-                    Shape::Circle { x, y, r } => at(x, y).map(|(x, y)| Ink::Circle { x, y, r: map.length(r) })?,
+                    Shape::Point { x, y, label } => {
+                        at(x, y).map(|(x, y)| Ink::Point { x, y, label })?
+                    }
+                    Shape::Circle { x, y, r } => at(x, y).map(|(x, y)| Ink::Circle {
+                        x,
+                        y,
+                        r: map.length(r),
+                    })?,
                     Shape::Arrow { x1, y1, x2, y2 } => {
                         let ((x1, y1), (x2, y2)) = (at(x1, y1)?, at(x2, y2)?);
                         Ink::Arrow { x1, y1, x2, y2 }
                     }
                     Shape::Highlight { x, y, w, h } => {
                         let (x, y) = at(x, y)?;
-                        Ink::Highlight(Rect { x, y, w: map.length(w), h: map.length(h) })
+                        Ink::Highlight(Rect {
+                            x,
+                            y,
+                            w: map.length(w),
+                            h: map.length(h),
+                        })
                     }
                 };
                 self.updates.push(Update::Ink(ink));
@@ -659,8 +878,16 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             Line::PointElement { label, .. } => {
                 let (_, element) = self.current_element(c, &lines::parse(&c.line)?)?;
                 let r = element.rect;
-                let label = if label.is_empty() { element.name } else { label };
-                self.updates.push(Update::Ink(Ink::Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0, label }));
+                let label = if label.is_empty() {
+                    element.name
+                } else {
+                    label
+                };
+                self.updates.push(Update::Ink(Ink::Point {
+                    x: r.x + r.w / 2.0,
+                    y: r.y + r.h / 2.0,
+                    label,
+                }));
                 return Ok(via("overlay"));
             }
             Line::Clear => self.updates.push(Update::Ink(Ink::Clear)),
@@ -674,10 +901,17 @@ impl<T: Transport, D: Desktop> Session<T, D> {
     /// The frame the model was looking at when it wrote this line.
     fn mapping(&mut self, c: &WireCommand) -> Result<Mapping, String> {
         let seq = c.frame_seq.ok_or("no_frame_mapping")?;
-        let mapping = self.frames.iter().find(|(s, _)| *s == seq).map(|(_, m)| m.clone()).ok_or("no_frame_mapping")?;
+        let mapping = self
+            .frames
+            .iter()
+            .find(|(s, _)| *s == seq)
+            .map(|(_, m)| m.clone())
+            .ok_or("no_frame_mapping")?;
         if let Some(shown) = &mapping.windows {
             let windows = self.desktop.windows();
-            let in_place = |(id, rect): &(WindowId, Rect)| windows.iter().any(|w| w.id == *id && w.rect == *rect);
+            let in_place = |(id, rect): &(WindowId, Rect)| {
+                windows.iter().any(|w| w.id == *id && w.rect == *rect)
+            };
             if !shown.iter().all(in_place) {
                 return Err("stale_target: the window moved".into());
             }
@@ -699,17 +933,29 @@ impl<T: Transport, D: Desktop> Session<T, D> {
                 events.iter().map(ToString::to_string).collect()
             }
         };
-        Ok(Outcome::Done(json!({ "via": "dry-run", "planned": planned })))
+        Ok(Outcome::Done(
+            json!({ "via": "dry-run", "planned": planned }),
+        ))
     }
 
     fn show_agent(&mut self, line: &Line, mapping: &Mapping) {
-        let (Line::Move { x, y } | Line::Click { x, y, .. } | Line::Scroll { x, y, .. } | Line::Drag { x1: x, y1: y, .. }) =
-            line
+        let (Line::Move { x, y }
+        | Line::Click { x, y, .. }
+        | Line::Scroll { x, y, .. }
+        | Line::Drag { x1: x, y1: y, .. }) = line
         else {
             return;
         };
         if let Ok((x, y)) = mapping.to_desktop(*x, *y) {
+            self.mark(x, y);
+        }
+    }
+
+    /// Show where the agent acts. Drive mode needs no marker: the pointer is there.
+    fn mark(&mut self, x: f64, y: f64) {
+        if self.cfg.mode != Mode::Drive {
             self.updates.push(Update::Agent { x, y });
+            self.quiet_until = Instant::now() + MARKER + Duration::from_millis(60);
         }
     }
 
@@ -720,7 +966,11 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         if line.element().is_some() {
             return self.act_on_element(c, line);
         }
-        if self.cfg.mode == Mode::Drive { self.drive(c, line) } else { self.act_in_background(c, line) }
+        if self.cfg.mode == Mode::Drive {
+            self.drive(c, line)
+        } else {
+            self.act_in_background(c, line)
+        }
     }
 
     fn open_app(&mut self, name: &str) -> Result<Outcome, String> {
@@ -730,7 +980,8 @@ impl<T: Transport, D: Desktop> Session<T, D> {
                 return Err("off_target_app".into());
             }
             let windows = self.desktop.windows();
-            let (group, _) = privacy::app_windows(&windows, process, self.aim).ok_or("open_not_found")?;
+            let (group, _) =
+                privacy::app_windows(&windows, process, self.aim).ok_or("open_not_found")?;
             self.aim = Some(group[0].id);
             if drive {
                 self.desktop.focus(&group[0])?;
@@ -746,22 +997,44 @@ impl<T: Transport, D: Desktop> Session<T, D> {
     }
 
     /// Element N of the table the model saw, as it is right now.
-    fn current_element(&mut self, c: &WireCommand, line: &Line) -> Result<(Window, Element), String> {
+    fn current_element(
+        &mut self,
+        c: &WireCommand,
+        line: &Line,
+    ) -> Result<(Window, Element), String> {
         let reference = c.element.as_ref().ok_or("bad_command: no element table")?;
         if line.element() != Some(reference.n) {
             return Err("bad_command: the element number does not match".into());
         }
-        let table = self.tables.iter().find(|t| t.id == reference.table).ok_or("stale_target")?;
-        let (_, then) = table.rows.get(reference.n as usize - 1).ok_or("stale_target")?;
+        let table = self
+            .tables
+            .iter()
+            .find(|t| t.id == reference.table)
+            .ok_or("stale_target")?;
+        let (_, then) = table
+            .rows
+            .get(reference.n as usize - 1)
+            .ok_or("stale_target")?;
         let (then, old_window) = (then.clone(), table.window.clone());
         let window = self.window(Some(old_window.id)).ok_or("stale_target")?;
         if !self.cfg.scope.allows(&window) {
             return Err("off_target_element".into());
         }
-        let now = self.desktop.reread(&window, &then.handle)?.ok_or("stale_target")?;
-        let place = |e: &Element, w: &Window| [e.rect.x - w.rect.x, e.rect.y - w.rect.y, e.rect.w, e.rect.h];
-        let moved = place(&then, &old_window).iter().zip(place(&now, &window)).any(|(a, b)| (a - b).abs() > 3.0);
-        if moved || now.secret || (now.role, &now.name, &now.description) != (then.role, &then.name, &then.description) {
+        let now = self
+            .desktop
+            .reread(&window, &then.handle)?
+            .ok_or("stale_target")?;
+        let place = |e: &Element, w: &Window| {
+            [e.rect.x - w.rect.x, e.rect.y - w.rect.y, e.rect.w, e.rect.h]
+        };
+        let moved = place(&then, &old_window)
+            .iter()
+            .zip(place(&now, &window))
+            .any(|(a, b)| (a - b).abs() > 3.0);
+        if moved
+            || now.secret
+            || (now.role, &now.name, &now.description) != (then.role, &then.name, &then.description)
+        {
             return Err("stale_target".into());
         }
         Ok((window, now))
@@ -778,15 +1051,22 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         self.use_element(&window, &element, &action)
     }
 
-    fn use_element(&mut self, window: &Window, element: &Element, action: &ElementAction) -> Result<Outcome, String> {
+    fn use_element(
+        &mut self,
+        window: &Window,
+        element: &Element,
+        action: &ElementAction,
+    ) -> Result<Outcome, String> {
         if !element.enabled && *action != ElementAction::Focus {
             return Err("element_disabled".into());
         }
         let r = element.rect;
-        self.updates.push(Update::Agent { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 });
+        self.mark(r.x + r.w / 2.0, r.y + r.h / 2.0);
         let how = self.desktop.act(window, element, action)?;
         self.aim = Some(window.id);
-        Ok(Outcome::Done(json!({ "via": how, "element": { "role": element.role, "title": element.name } })))
+        Ok(Outcome::Done(
+            json!({ "via": how, "element": { "role": element.role, "title": element.name } }),
+        ))
     }
 
     /// The window at a place in the frame, topmost first.
@@ -797,23 +1077,33 @@ impl<T: Transport, D: Desktop> Session<T, D> {
                 let id = shown.iter().find(|(_, r)| r.contains(x, y))?.0;
                 windows.into_iter().find(|w| w.id == id)
             }
-            None => windows.into_iter().find(|w| w.visible && w.rect.contains(x, y)),
+            None => windows
+                .into_iter()
+                .find(|w| w.visible && w.rect.contains(x, y)),
         }
     }
 
     /// Ask before a click lands on "Send" or "Delete", unless the brain did.
     fn ask_first(&mut self, c: &WireCommand, element: &Element) -> Option<Outcome> {
-        let name = if element.name.is_empty() { &element.description } else { &element.name };
+        let name = if element.name.is_empty() {
+            &element.description
+        } else {
+            &element.name
+        };
         if !self.cfg.confirmations || self.approved.contains(&c.cmd_id) || !risk::is_risky(name) {
             return None;
         }
         let id = format!("local-{}", c.cmd_id);
         self.updates.push(Update::Ask {
             id: id.clone(),
-            question: format!("press {:?}", name.chars().take(80).collect::<String>()),
+            question: format!("press “{}”", name.chars().take(80).collect::<String>()),
             seconds: LOCAL_ASK.as_secs_f64(),
         });
-        Some(Outcome::Later(Pending::Ask { id, command: c.clone(), until: Instant::now() + LOCAL_ASK }))
+        Some(Outcome::Later(Pending::Ask {
+            id,
+            command: c.clone(),
+            until: Instant::now() + LOCAL_ASK,
+        }))
     }
 
     fn act_in_background(&mut self, c: &WireCommand, line: &Line) -> Result<Outcome, String> {
@@ -823,11 +1113,19 @@ impl<T: Transport, D: Desktop> Session<T, D> {
                 self.show_agent(line, &mapping);
                 Ok(via("overlay"))
             }
-            Line::Click { x, y, button: lines::Button::Left, count: 1 } => {
+            Line::Click {
+                x,
+                y,
+                button: lines::Button::Left,
+                count: 1,
+            } => {
                 let mapping = self.mapping(c)?;
                 let (x, y) = mapping.to_desktop(*x, *y)?;
                 let window = self.target_window(&mapping, x, y)?;
-                let element = self.desktop.element_at(&window, x, y)?.ok_or("no_element_here")?;
+                let element = self
+                    .desktop
+                    .element_at(&window, x, y)?
+                    .ok_or("no_element_here")?;
                 if element.secret || element.role == "field" {
                     return self.use_element(&window, &element, &ElementAction::Focus);
                 }
@@ -842,13 +1140,21 @@ impl<T: Transport, D: Desktop> Session<T, D> {
                 let window = self.target_window(&mapping, x, y)?;
                 self.show_agent(line, &mapping);
                 let (key, amount, page) = match (dx.abs() > dy.abs(), *dx, *dy) {
-                    (true, dx, _) => (if dx > 0 { "right" } else { "left" }, mapping.length(dx.abs()), 40.0),
-                    (false, _, dy) => {
-                        (if dy > 0 { "pagedown" } else { "pageup" }, mapping.length(dy.abs()), window.rect.h * 0.85)
-                    }
+                    (true, dx, _) => (
+                        if dx > 0 { "right" } else { "left" },
+                        mapping.length(dx.abs()),
+                        40.0,
+                    ),
+                    (false, _, dy) => (
+                        if dy > 0 { "pagedown" } else { "pageup" },
+                        mapping.length(dy.abs()),
+                        window.rect.h * 0.85,
+                    ),
                 };
                 let times = (amount / page).round().clamp(1.0, 20.0) as u32;
-                self.desktop.press_in(&window, &[key.to_string()], times).map(via)
+                self.desktop
+                    .press_in(&window, &[key.to_string()], times)
+                    .map(via)
             }
             Line::Press { keys } => {
                 if keys.iter().any(|k| k == "super") {
@@ -871,7 +1177,11 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             return Err("own_window".into());
         }
         let window = self.window_at(mapping, x, y).ok_or("no_element_here")?;
-        if self.cfg.scope.allows(&window) { Ok(window) } else { Err("off_target_window".into()) }
+        if self.cfg.scope.allows(&window) {
+            Ok(window)
+        } else {
+            Err("off_target_window".into())
+        }
     }
 
     fn typing_window(&mut self) -> Result<Window, String> {
@@ -880,14 +1190,17 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         }
         // The last window closed: carry on in whichever one is in front now.
         self.aim = self.starting_window();
-        self.window(self.aim).ok_or_else(|| "no_element_here: no window to type in".into())
+        self.window(self.aim)
+            .ok_or_else(|| "no_element_here: no window to type in".into())
     }
 
     fn drive(&mut self, c: &WireCommand, line: &Line) -> Result<Outcome, String> {
         let mapping = self.mapping(c)?;
         let events = plan::plan(line, &mapping)?;
         let places: Vec<(i64, i64)> = match line {
-            Line::Move { x, y } | Line::Click { x, y, .. } | Line::Scroll { x, y, .. } => vec![(*x, *y)],
+            Line::Move { x, y } | Line::Click { x, y, .. } | Line::Scroll { x, y, .. } => {
+                vec![(*x, *y)]
+            }
             Line::Drag { x1, y1, x2, y2 } => vec![(*x1, *y1), (*x2, *y2)],
             _ => vec![],
         };
@@ -928,7 +1241,11 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             return Err("own_window".into());
         }
         if self.cfg.scope.app().is_some() {
-            let top = self.desktop.windows().into_iter().find(|w| w.visible && w.rect.contains(x, y));
+            let top = self
+                .desktop
+                .windows()
+                .into_iter()
+                .find(|w| w.visible && w.rect.contains(x, y));
             if !top.is_some_and(|w| self.cfg.scope.allows(&w)) {
                 return Err("off_target_window".into());
             }
@@ -937,12 +1254,17 @@ impl<T: Transport, D: Desktop> Session<T, D> {
     }
 
     fn check_keyboard(&mut self, keys: &[String]) -> Result<(), String> {
-        if keys.iter().any(|k| k == "super") || (!keys.is_empty() && self.desktop.takes_shortcut(keys)) {
+        if keys.iter().any(|k| k == "super")
+            || (!keys.is_empty() && self.desktop.takes_shortcut(keys))
+        {
             return Err("blocked_shortcut".into());
         }
         if self.cfg.scope.app().is_some() {
             let active = self.desktop.active();
-            if !self.window(active).is_some_and(|w| self.cfg.scope.allows(&w)) {
+            if !self
+                .window(active)
+                .is_some_and(|w| self.cfg.scope.allows(&w))
+            {
                 return Err("off_target_window: another app has the keyboard".into());
             }
         }
@@ -952,7 +1274,12 @@ impl<T: Transport, D: Desktop> Session<T, D> {
 
 /// "chrome" names "Google Chrome".
 fn same_name(asked: &str, app: &str) -> bool {
-    let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let plain = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
     let (asked, app) = (plain(asked), plain(app));
     !asked.is_empty() && !app.is_empty() && (asked.contains(&app) || app.contains(&asked))
 }

@@ -20,7 +20,9 @@ impl Button {
     }
 
     fn parse(word: &str) -> Option<Button> {
-        [Button::Left, Button::Right, Button::Middle].into_iter().find(|b| b.name() == word)
+        [Button::Left, Button::Right, Button::Middle]
+            .into_iter()
+            .find(|b| b.name() == word)
     }
 }
 
@@ -34,28 +36,78 @@ pub enum Shape {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Line {
-    Move { x: i64, y: i64 },
-    Click { x: i64, y: i64, button: Button, count: u32 },
-    Drag { x1: i64, y1: i64, x2: i64, y2: i64 },
-    Scroll { x: i64, y: i64, dx: i64, dy: i64 },
-    Type { text: String },
-    Press { keys: Vec<String> },
-    Hold { key: String },
-    Release { key: String },
-    HoldMouse { button: Button },
-    ReleaseMouse { button: Button },
+    Move {
+        x: i64,
+        y: i64,
+    },
+    Click {
+        x: i64,
+        y: i64,
+        button: Button,
+        count: u32,
+    },
+    Drag {
+        x1: i64,
+        y1: i64,
+        x2: i64,
+        y2: i64,
+    },
+    Scroll {
+        x: i64,
+        y: i64,
+        dx: i64,
+        dy: i64,
+    },
+    Type {
+        text: String,
+    },
+    Press {
+        keys: Vec<String>,
+    },
+    Hold {
+        key: String,
+    },
+    Release {
+        key: String,
+    },
+    HoldMouse {
+        button: Button,
+    },
+    ReleaseMouse {
+        button: Button,
+    },
     ReleaseAll,
-    Wait { ms: u64 },
-    Open { name: String },
-    PressElement { n: u32 },
-    TypeElement { n: u32, text: String },
-    FocusElement { n: u32 },
-    PointElement { n: u32, label: String },
+    Wait {
+        ms: u64,
+    },
+    Open {
+        name: String,
+    },
+    PressElement {
+        n: u32,
+    },
+    TypeElement {
+        n: u32,
+        text: String,
+    },
+    FocusElement {
+        n: u32,
+    },
+    PointElement {
+        n: u32,
+        label: String,
+    },
     Show(Shape),
     Clear,
-    Say { text: String },
-    Done { text: String },
-    Note { text: String },
+    Say {
+        text: String,
+    },
+    Done {
+        text: String,
+    },
+    Note {
+        text: String,
+    },
     /// `task ...` and `inspect ...`: the brain already did the work.
     BrainOnly,
 }
@@ -123,13 +175,21 @@ fn only_text(s: &str, max: usize) -> Result<String, String> {
 }
 
 fn optional_label(s: &str) -> Result<String, String> {
-    if s.is_empty() { Ok(String::new()) } else { only_text(s, 200) }
+    if s.is_empty() {
+        Ok(String::new())
+    } else {
+        only_text(s, 200)
+    }
 }
 
 fn numbers<const N: usize>(rest: &str) -> Result<[i64; N], String> {
-    let parsed: Vec<i64> =
-        rest.split(' ').map(|t| t.parse().map_err(|_| format!("not a number: {t}"))).collect::<Result<_, _>>()?;
-    parsed.try_into().map_err(|_| format!("expected {N} numbers"))
+    let parsed: Vec<i64> = rest
+        .split(' ')
+        .map(|t| t.parse().map_err(|_| format!("not a number: {t}")))
+        .collect::<Result<_, _>>()?;
+    parsed
+        .try_into()
+        .map_err(|_| format!("expected {N} numbers"))
 }
 
 fn element(rest: &str) -> Result<(u32, &str), String> {
@@ -158,7 +218,12 @@ pub fn parse(line: &str) -> Result<Line, String> {
         }
         "double" => {
             let [x, y] = numbers(rest)?;
-            Line::Click { x, y, button: Button::Left, count: 2 }
+            Line::Click {
+                x,
+                y,
+                button: Button::Left,
+                count: 2,
+            }
         }
         "click" => {
             let words: Vec<&str> = rest.split(' ').collect();
@@ -167,9 +232,16 @@ pub fn parse(line: &str) -> Result<Line, String> {
                 [head @ .., "x3"] => (3, head),
                 all => (1, all),
             };
-            let [x, y, button] = words else { return Err("click needs X Y BUTTON".into()) };
+            let [x, y, button] = words else {
+                return Err("click needs X Y BUTTON".into());
+            };
             let [x, y] = numbers(&format!("{x} {y}"))?;
-            Line::Click { x, y, button: Button::parse(button).ok_or("unknown mouse button")?, count }
+            Line::Click {
+                x,
+                y,
+                button: Button::parse(button).ok_or("unknown mouse button")?,
+                count,
+            }
         }
         "drag" => {
             let [x1, y1, x2, y2] = numbers(rest)?;
@@ -181,10 +253,17 @@ pub fn parse(line: &str) -> Result<Line, String> {
         }
         "type" if on_element => {
             let (n, text) = element(rest)?;
-            Line::TypeElement { n, text: only_text(text, MAX_TYPE_CHARS)? }
+            Line::TypeElement {
+                n,
+                text: only_text(text, MAX_TYPE_CHARS)?,
+            }
         }
-        "type" => Line::Type { text: only_text(rest, MAX_TYPE_CHARS)? },
-        "press" if on_element => Line::PressElement { n: bare_element(rest)? },
+        "type" => Line::Type {
+            text: only_text(rest, MAX_TYPE_CHARS)?,
+        },
+        "press" if on_element => Line::PressElement {
+            n: bare_element(rest)?,
+        },
         "press" => {
             let keys: Vec<String> = rest.split('+').map(str::to_string).collect();
             if let Some(bad) = keys.iter().find(|k| !is_key(k)) {
@@ -192,12 +271,18 @@ pub fn parse(line: &str) -> Result<Line, String> {
             }
             Line::Press { keys }
         }
-        "focus" => Line::FocusElement { n: bare_element(rest)? },
+        "focus" => Line::FocusElement {
+            n: bare_element(rest)?,
+        },
         "hold" | "release" => {
             let hold = verb == "hold";
             if let Some(name) = rest.strip_prefix("mouse ") {
                 let button = Button::parse(name).ok_or("unknown mouse button")?;
-                return Ok(if hold { Line::HoldMouse { button } } else { Line::ReleaseMouse { button } });
+                return Ok(if hold {
+                    Line::HoldMouse { button }
+                } else {
+                    Line::ReleaseMouse { button }
+                });
             }
             match rest {
                 "all" if !hold => Line::ReleaseAll,
@@ -219,13 +304,20 @@ pub fn parse(line: &str) -> Result<Line, String> {
         }
         "point" if on_element => {
             let (n, label) = element(rest)?;
-            Line::PointElement { n, label: optional_label(label)? }
+            Line::PointElement {
+                n,
+                label: optional_label(label)?,
+            }
         }
         "point" => {
             let mut parts = rest.splitn(3, ' ');
             let (x, y) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
             let [x, y] = numbers(&format!("{x} {y}"))?;
-            Line::Show(Shape::Point { x, y, label: optional_label(parts.next().unwrap_or(""))? })
+            Line::Show(Shape::Point {
+                x,
+                y,
+                label: optional_label(parts.next().unwrap_or(""))?,
+            })
         }
         "circle" => {
             let [x, y, r] = numbers(rest)?;
@@ -240,9 +332,15 @@ pub fn parse(line: &str) -> Result<Line, String> {
             Line::Show(Shape::Highlight { x, y, w, h })
         }
         "clear" if rest.is_empty() => Line::Clear,
-        "say" => Line::Say { text: only_text(rest, long)? },
-        "done" => Line::Done { text: only_text(rest, long)? },
-        "note" => Line::Note { text: only_text(rest, long)? },
+        "say" => Line::Say {
+            text: only_text(rest, long)?,
+        },
+        "done" => Line::Done {
+            text: only_text(rest, long)?,
+        },
+        "note" => Line::Note {
+            text: only_text(rest, long)?,
+        },
         "task" | "inspect" => Line::BrainOnly,
         _ => return Err(format!("unknown command {verb:?}")),
     })
@@ -250,14 +348,43 @@ pub fn parse(line: &str) -> Result<Line, String> {
 
 pub const MODIFIERS: [&str; 4] = ["ctrl", "alt", "shift", "super"];
 const NAMED_KEYS: [&str; 29] = [
-    "return", "tab", "space", "backspace", "delete", "escape", "insert", "home", "end", "pageup", "pagedown", "left",
-    "right", "up", "down", "menu", "print", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
+    "return",
+    "tab",
+    "space",
+    "backspace",
+    "delete",
+    "escape",
+    "insert",
+    "home",
+    "end",
+    "pageup",
+    "pagedown",
+    "left",
+    "right",
+    "up",
+    "down",
+    "menu",
+    "print",
+    "f1",
+    "f2",
+    "f3",
+    "f4",
+    "f5",
+    "f6",
+    "f7",
+    "f8",
+    "f9",
+    "f10",
+    "f11",
+    "f12",
 ];
 
 /// The key names the brain sends (`brain/src/freefall/keys.py`).
 pub fn is_key(name: &str) -> bool {
     if name.len() == 1 {
-        return name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "=-[]';\\,/.`".contains(c));
+        return name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "=-[]';\\,/.`".contains(c));
     }
     !name.is_empty() && (MODIFIERS.contains(&name) || NAMED_KEYS.contains(&name))
 }
@@ -271,24 +398,98 @@ mod tests {
         let button = Button::Right;
         for (text, line) in [
             ("move 640 360", Line::Move { x: 640, y: 360 }),
-            ("click 640 360 right x2", Line::Click { x: 640, y: 360, button, count: 2 }),
-            ("double 1 2", Line::Click { x: 1, y: 2, button: Button::Left, count: 2 }),
-            ("drag 1 2 3 4", Line::Drag { x1: 1, y1: 2, x2: 3, y2: 4 }),
-            ("scroll 1 2 0 -360", Line::Scroll { x: 1, y: 2, dx: 0, dy: -360 }),
-            (r#"type "hello \"you\"\n\\""#, Line::Type { text: "hello \"you\"\n\\".into() }),
-            ("press ctrl+shift+t", Line::Press { keys: vec!["ctrl".into(), "shift".into(), "t".into()] }),
+            (
+                "click 640 360 right x2",
+                Line::Click {
+                    x: 640,
+                    y: 360,
+                    button,
+                    count: 2,
+                },
+            ),
+            (
+                "double 1 2",
+                Line::Click {
+                    x: 1,
+                    y: 2,
+                    button: Button::Left,
+                    count: 2,
+                },
+            ),
+            (
+                "drag 1 2 3 4",
+                Line::Drag {
+                    x1: 1,
+                    y1: 2,
+                    x2: 3,
+                    y2: 4,
+                },
+            ),
+            (
+                "scroll 1 2 0 -360",
+                Line::Scroll {
+                    x: 1,
+                    y: 2,
+                    dx: 0,
+                    dy: -360,
+                },
+            ),
+            (
+                r#"type "hello \"you\"\n\\""#,
+                Line::Type {
+                    text: "hello \"you\"\n\\".into(),
+                },
+            ),
+            (
+                "press ctrl+shift+t",
+                Line::Press {
+                    keys: vec!["ctrl".into(), "shift".into(), "t".into()],
+                },
+            ),
             ("press #3", Line::PressElement { n: 3 }),
-            (r#"type #2 "Jev""#, Line::TypeElement { n: 2, text: "Jev".into() }),
+            (
+                r#"type #2 "Jev""#,
+                Line::TypeElement {
+                    n: 2,
+                    text: "Jev".into(),
+                },
+            ),
             ("focus #9", Line::FocusElement { n: 9 }),
-            ("hold shift", Line::Hold { key: "shift".into() }),
+            (
+                "hold shift",
+                Line::Hold {
+                    key: "shift".into(),
+                },
+            ),
             ("hold mouse right", Line::HoldMouse { button }),
             ("release mouse right", Line::ReleaseMouse { button }),
             ("release all", Line::ReleaseAll),
             ("wait 250", Line::Wait { ms: 250 }),
-            (r#"open "Text Editor""#, Line::Open { name: "Text Editor".into() }),
-            (r#"point 5 6 "Here it is""#, Line::Show(Shape::Point { x: 5, y: 6, label: "Here it is".into() })),
-            ("point #4", Line::PointElement { n: 4, label: String::new() }),
-            ("circle 5 6 7", Line::Show(Shape::Circle { x: 5, y: 6, r: 7 })),
+            (
+                r#"open "Text Editor""#,
+                Line::Open {
+                    name: "Text Editor".into(),
+                },
+            ),
+            (
+                r#"point 5 6 "Here it is""#,
+                Line::Show(Shape::Point {
+                    x: 5,
+                    y: 6,
+                    label: "Here it is".into(),
+                }),
+            ),
+            (
+                "point #4",
+                Line::PointElement {
+                    n: 4,
+                    label: String::new(),
+                },
+            ),
+            (
+                "circle 5 6 7",
+                Line::Show(Shape::Circle { x: 5, y: 6, r: 7 }),
+            ),
             ("clear", Line::Clear),
             (r#"say "hi""#, Line::Say { text: "hi".into() }),
             (r#"task add "x""#, Line::BrainOnly),
@@ -300,9 +501,28 @@ mod tests {
     #[test]
     fn refuses_anything_not_in_the_strict_spelling() {
         for bad in [
-            "", "click", "click 1 2", "click 1 2 sideways", "click 1 2 left x9", "type hello", r#"type "a" b"#,
-            r#"type "a"#, "press", "press a++b", "press cmd+q", "focus 3", "press #0", "press #3 x", "wait 99999",
-            "rm -rf /", "move 1 2 3", "hold all", "release mouse", r#"open """#, "clear all", "point 5",
+            "",
+            "click",
+            "click 1 2",
+            "click 1 2 sideways",
+            "click 1 2 left x9",
+            "type hello",
+            r#"type "a" b"#,
+            r#"type "a"#,
+            "press",
+            "press a++b",
+            "press cmd+q",
+            "focus 3",
+            "press #0",
+            "press #3 x",
+            "wait 99999",
+            "rm -rf /",
+            "move 1 2 3",
+            "hold all",
+            "release mouse",
+            r#"open """#,
+            "clear all",
+            "point 5",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
@@ -311,10 +531,26 @@ mod tests {
 
     #[test]
     fn guide_mode_never_gets_an_acting_line() {
-        for line in ["click 1 2 left", "press a", r#"open "x""#, "release all", r#"type "x""#, "move 1 2", "press #1"] {
+        for line in [
+            "click 1 2 left",
+            "press a",
+            r#"open "x""#,
+            "release all",
+            r#"type "x""#,
+            "move 1 2",
+            "press #1",
+        ] {
             assert!(parse(line).unwrap().acts(), "{line}");
         }
-        for line in ["point 1 2", "point #1", "clear", "circle 1 2 3", r#"say "x""#, "wait 5", "inspect 1 2 3 4"] {
+        for line in [
+            "point 1 2",
+            "point #1",
+            "clear",
+            "circle 1 2 3",
+            r#"say "x""#,
+            "wait 5",
+            "inspect 1 2 3 4",
+        ] {
             assert!(!parse(line).unwrap().acts(), "{line}");
         }
     }
