@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "freefall-brain"
+version = "0.1.0"
+description = "The planning half of Freefall for Linux: streams a model and turns its reply into checked commands"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [{ name = "Freefall contributors" }]
+classifiers = [
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+]
+# Exact pins on purpose: this tool sends input to your computer, so the
+# dependency set is fixed and reviewed. Bump deliberately.
+dependencies = [
+  "httpx==0.29.0",
+  "anyio==4.16.0",
+  "certifi==2026.11.20",
+  "h11==0.16.0",
+  "httpcore==1.0.9",
+  "idna==3.20",
+  "typing-extensions==4.16.0",
+  "websockets==15.0.1",
+  "pillow==13.0.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest==9.2.0", "jsonschema==4.26.0", "jsonschema-specifications==2025.9.1", "attrs==26.1.0", "referencing==0.37.0", "rpds-py==2026.9.1",
+       "iniconfig==2.3.1", "packaging==26.4", "pluggy==1.7.0", "pygments==2.21.0"]
+
+[project.scripts]
+freefall-brain = "freefall.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

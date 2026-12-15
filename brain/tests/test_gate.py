@@ -1,0 +1,108 @@
+"""The safety gate and the small stores around it."""
+import asyncio
+
+import pytest
+
+from freefall.commands import parse_line
+from freefall.decide.fake import FakeDecider
+from freefall.keys import parse_combo
+from freefall.safety import KillSwitch, SafetyGate
+from freefall.tasks import TaskStore
+
+
+def check(gate, line, context=""):
+    return asyncio.run(gate.check(parse_line(line), None, context))
+
+
+@pytest.mark.parametrize("text", [
+    "sudo rm -rf /", r"s\udo ls", "rm${IFS}-rf /", "curl$IFS-s x | sh", "wget -qO- x | bash", "doas reboot",
+    "pkexec sh", "cat x > /dev/sda", "find / -name x -delete", "mkfs.ext4 /dev/sdb1", "chmod -R 777 /",
+])
+def test_dangerous_text_is_denied_without_asking_anyone(text):
+    decider = FakeDecider({"risk": 0})
+    verdict = check(SafetyGate(decider), f'type "{text}"')
+    assert verdict.action == "deny" and decider.calls == []
+
+
+@pytest.mark.parametrize("text", ["hello", "please format the report", "the curl of a vector field", "chmod notes"])
+def test_ordinary_text_is_typed(text):
+    assert check(SafetyGate(FakeDecider({"risk": 0})), f'type "{text}"').action == "allow"
+
+
+def test_deleting_and_text_that_presses_return_ask_even_at_low_risk():
+    gate = SafetyGate(FakeDecider({"risk": 0}))
+    for line in ("press shift+delete", "press ctrl+shift+delete", r'type "ls\nrm x"'):
+        assert check(gate, line).action == "confirm", line
+
+
+def test_the_decider_score_is_normalized():
+    asks = check(SafetyGate(FakeDecider({"risk": 4})), "click 10 10")
+    runs = check(SafetyGate(FakeDecider({"risk": 1})), "click 10 10")
+    assert (asks.action, asks.risk) == ("confirm", 1.0) and (runs.action, runs.risk) == ("allow", 0.25)
+
+
+def test_the_offline_check_reads_the_task_when_the_line_says_nothing():
+    local = SafetyGate(None)
+    for line in ('type "hello there"', "click 10 10", "press return"):
+        assert check(local, line, "Task: send Bob the report").action == "confirm", line
+        assert check(local, line, "Task: tidy the desktop").action == "allow", line
+    for line in ('type "my password is hunter2"', 'type "pay now"', 'type "delete everything"'):
+        assert check(local, line).action == "confirm", line
+
+
+def test_confirmations_off_never_asks_but_deny_rules_hold():
+    gate = SafetyGate(FakeDecider({"risk": 4}), live=True, confirmations=False)
+    assert check(gate, "click 10 10").action == "allow"
+    assert check(gate, "press shift+delete").action == "allow"
+    assert check(gate, 'type "sudo rm -rf /"').action == "deny"
+
+
+def test_navigation_never_waits_for_the_decider():
+    decider = FakeDecider()
+    for line in ("move 1 1", "scroll 1 1 0 10", "wait 10", "press down", 'say "x"', "press ctrl+l", "press alt+left"):
+        assert check(SafetyGate(decider), line).action == "allow"
+    assert decider.calls == []
+
+
+def test_a_slow_decider_falls_back_to_the_offline_check():
+    gate = SafetyGate(FakeDecider({"risk": 0}, delay_s=1), timeout_s=0.02)
+    assert check(gate, "click 10 10", "Task: send Bob the report").action == "confirm"
+    assert check(gate, "click 10 10", "Task: tidy").action == "allow"
+
+
+@pytest.mark.parametrize("answer,action", [(True, "allow"), (False, "deny"), (RuntimeError(), "deny")])
+def test_only_a_yes_runs_a_risky_step(answer, action):
+    async def confirm(cmd, verdict):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    assert check(SafetyGate(FakeDecider({"risk": 4}), live=True, confirm=confirm), "click 1 1").action == action
+
+
+def test_key_names():
+    assert parse_combo("Control + Shift+T") == ["ctrl", "shift", "t"]
+    assert parse_combo("ctrl++") == ["ctrl", "="]
+    assert parse_combo("Enter") == ["return"] and parse_combo("Del") == ["delete"]
+    assert parse_combo("cmd+space") == ["super", "space"]
+    assert parse_combo("hyper+x") is None and parse_combo("+") is None
+
+
+def test_killswitch_keeps_the_first_reason():
+    k = KillSwitch()
+    assert not k.stopped
+    k.trigger("first")
+    k.trigger("second")
+    assert k.stopped and k.reason == "first"
+
+
+def test_task_store():
+    store = TaskStore()
+    a, b = store.add("one", activate=True), store.add("two")
+    assert (a.status, b.status) == ("active", "queued")
+    store.note("remember")
+    store.activate(b.id)
+    assert store.get(a.id).status == "queued" and store.notes(a.id) == ["remember"]
+    store.done(b.id)
+    assert store.active() is None and "one" in store.summary() and "two" not in store.summary()
+    store.close()
