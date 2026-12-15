@@ -1,0 +1,131 @@
+//! Everything a session needs from the desktop. `crates/app` implements it
+//! for Hyprland; `fakes` implements it for tests.
+
+use crate::plan::InputEvent;
+use crate::protocol::DisplayInfo;
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl Rect {
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h
+    }
+
+    pub fn union(self, o: Rect) -> Rect {
+        let (x, y) = (self.x.min(o.x), self.y.min(o.y));
+        Rect { x, y, w: (self.x + self.w).max(o.x + o.w) - x, h: (self.y + self.h).max(o.y + o.h) - y }
+    }
+}
+
+/// One running program. A pid can be reused, so its start time goes with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Process {
+    pub pid: u32,
+    pub started: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WindowId(pub u64);
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Window {
+    pub id: WindowId,
+    pub process: Process,
+    /// The app's name as its launcher shows it, e.g. "Text Editor".
+    pub app: String,
+    pub title: String,
+    pub rect: Rect,
+    pub display: u32,
+    /// On a workspace that is showing right now.
+    pub visible: bool,
+    pub workspace: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Frame {
+    pub jpeg: Vec<u8>,
+    pub size: [u32; 2],
+}
+
+/// Where an element lives, opaque to the session.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Handle(pub String);
+
+/// One accessibility element, in desktop points.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Element {
+    pub handle: Handle,
+    /// button, field, link, tab, menuitem, cell, row, checkbox, radio,
+    /// combobox, slider, text, image, group or window.
+    pub role: &'static str,
+    pub name: String,
+    pub description: String,
+    pub value: Option<String>,
+    pub enabled: bool,
+    /// A password field: never listed, never read.
+    pub secret: bool,
+    pub rect: Rect,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ElementAction {
+    Press,
+    Focus,
+    Insert(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Opened {
+    /// The window to work in from now on, once it is there.
+    pub window: Option<WindowId>,
+}
+
+/// Errors are the codes in `x-client-errors` of the protocol file, optionally
+/// followed by ": detail".
+pub trait Desktop {
+    /// `input_backend` in session.create.
+    fn name(&self) -> &'static str;
+    fn displays(&mut self) -> Vec<DisplayInfo>;
+    /// Topmost first.
+    fn windows(&mut self) -> Vec<Window>;
+    fn active(&mut self) -> Option<WindowId>;
+    fn pointer(&mut self) -> Option<(f64, f64)>;
+    /// Freefall's own panels on screen.
+    fn own_panels(&mut self) -> Vec<Rect>;
+    fn running(&self, process: Process) -> bool;
+
+    fn capture_display(&mut self, display: u32) -> Result<Frame, String>;
+    /// Only these windows' own pixels, over black.
+    fn capture_windows(&mut self, windows: &[Window], region: Rect) -> Result<Frame, String>;
+
+    /// The elements of one process in one window, controls first.
+    fn elements(&mut self, window: &Window) -> Result<Vec<Element>, String>;
+    /// The element a click at this place would reach.
+    fn element_at(&mut self, window: &Window, x: f64, y: f64) -> Result<Option<Element>, String>;
+    /// The element as it is now, or None when it is gone.
+    fn reread(&mut self, window: &Window, handle: &Handle) -> Result<Option<Element>, String>;
+    fn act(&mut self, window: &Window, element: &Element, action: &ElementAction) -> Result<&'static str, String>;
+
+    /// Would the desktop itself take this shortcut?
+    fn takes_shortcut(&mut self, keys: &[String]) -> bool;
+    /// Keys for one window, whichever window has the focus.
+    fn press_in(&mut self, window: &Window, keys: &[String], times: u32) -> Result<&'static str, String>;
+    fn type_in(&mut self, window: &Window, text: &str) -> Result<&'static str, String>;
+
+    /// Real pointer and keyboard input (Drive mode).
+    fn post(&mut self, events: &[InputEvent]) -> Result<&'static str, String>;
+    /// Keys and buttons held down by `post`.
+    fn held(&self) -> Vec<String>;
+    fn release_all(&mut self) -> Vec<String>;
+
+    fn focus(&mut self, window: &Window) -> Result<(), String>;
+    /// Launch an app or folder, or find its window. `focus`: bring it to the
+    /// user as well (Drive mode).
+    fn open(&mut self, name: &str, focus: bool) -> Result<Opened, String>;
+}

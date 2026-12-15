@@ -1,0 +1,402 @@
+//! Whole requests against a scripted brain and a fake desktop.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use freefall_core::abort::{Abort, StopReason};
+use freefall_core::desktop::{Process, Rect, WindowId};
+use freefall_core::fakes::{FakeDesktop, State, element, window};
+use freefall_core::privacy::Scope;
+use freefall_core::protocol::Mode;
+use freefall_core::session::{Config, Ink, Session, Update};
+use freefall_core::transport::{MemTransport, Transport, mem_pair};
+use serde_json::{Value, json};
+
+const MS: Duration = Duration::from_millis(1);
+const RECT: Rect = Rect { x: 100.0, y: 100.0, w: 600.0, h: 400.0 };
+const APP: Process = Process { pid: 10, started: 1 };
+
+struct Test {
+    session: Session<MemTransport, FakeDesktop>,
+    brain: MemTransport,
+    state: Rc<RefCell<State>>,
+    abort: Abort,
+    seen: Vec<Update>,
+    commands: u32,
+    frame: u32,
+}
+
+impl Test {
+    fn new(mode: Mode, scope: Scope) -> Test {
+        Test::with(Config { client: "test".into(), mode, scope, drive_consent: true, confirmations: true })
+    }
+
+    fn with(cfg: Config) -> Test {
+        let desktop = FakeDesktop::default();
+        let (state, abort) = (desktop.state.clone(), desktop.abort.clone());
+        {
+            let mut s = state.borrow_mut();
+            s.windows = vec![
+                window(1, 10, "Notes", RECT),
+                window(2, 20, "Mail", Rect { x: 0.0, y: 0.0, w: 1280.0, h: 800.0 }),
+            ];
+            s.active = Some(WindowId(1));
+            s.elements = vec![
+                element("save", "button", "Save", Rect { x: 110.0, y: 110.0, w: 80.0, h: 30.0 }),
+                element("send", "button", "Send", Rect { x: 210.0, y: 110.0, w: 80.0, h: 30.0 }),
+                element("body", "field", "Body", Rect { x: 110.0, y: 200.0, w: 400.0, h: 200.0 }),
+            ];
+            s.shortcuts = vec![vec!["alt".into(), "tab".into()]];
+            s.apps = vec![("mail".into(), WindowId(2))];
+        }
+        let (client, mut brain) = mem_pair();
+        let hello = json!({"type": "session.created", "data": {"session": "s1", "brain": "test"}});
+        brain.send_text(hello.to_string()).unwrap();
+        let session = Session::open(cfg, client, desktop, abort.clone(), Duration::from_secs(1)).unwrap();
+        Test { session, brain, state, abort, seen: vec![], commands: 0, frame: 0 }
+    }
+
+    fn started(mode: Mode, scope: Scope) -> Test {
+        let mut t = Test::new(mode, scope);
+        t.session.ask("do it").unwrap();
+        t.emit("task.updated", json!({"task_id": 1, "state": "active", "title": "do it"}));
+        t.pump();
+        t
+    }
+
+    fn emit(&mut self, kind: &str, data: Value) {
+        self.brain.send_text(json!({"type": kind, "data": data}).to_string()).unwrap();
+    }
+
+    fn pump(&mut self) -> Vec<(String, Value)> {
+        for _ in 0..4 {
+            self.session.step(MS).unwrap();
+        }
+        self.seen.extend(self.session.take_updates());
+        self.sent()
+    }
+
+    fn sent(&mut self) -> Vec<(String, Value)> {
+        let mut out = vec![];
+        while let Some(message) = self.brain.next(MS) {
+            let Ok(text) = message.to_text() else { continue };
+            let Ok(event) = serde_json::from_str::<Value>(text) else { continue };
+            if event["type"] == "media.frame.meta" {
+                self.frame = event["data"]["seq"].as_u64().unwrap() as u32;
+            }
+            out.push((event["type"].as_str().unwrap().to_string(), event["data"].clone()));
+        }
+        out
+    }
+
+    fn send_line(&mut self, line: &str, element: Option<(&str, u32)>) {
+        self.commands += 1;
+        let mut c = json!({"cmd_id": format!("c{}", self.commands), "line": line, "frame_seq": self.frame,
+            "mode": self.session.cfg.mode});
+        if let Some((table, n)) = element {
+            c["element"] = json!({"table": table, "n": n});
+        }
+        self.emit("computer.commands", json!({"cmds": [c]}));
+    }
+
+    /// Run one line and return `via`, or the error code.
+    fn line(&mut self, line: &str) -> Result<String, String> {
+        self.line_on(line, None)
+    }
+
+    fn line_on(&mut self, line: &str, element: Option<(&str, u32)>) -> Result<String, String> {
+        self.send_line(line, element);
+        self.result().unwrap_or_else(|| panic!("no answer to {line}"))
+    }
+
+    fn result(&mut self) -> Option<Result<String, String>> {
+        let sent = self.pump();
+        let (_, data) = sent.iter().find(|(kind, _)| kind == "computer.command.results")?;
+        let r = &data["results"][0];
+        Some(if r["ok"] == true {
+            Ok(r["observed"]["via"].as_str().unwrap().into())
+        } else {
+            Err(r["error"].as_str().unwrap().split(':').next().unwrap().into())
+        })
+    }
+
+    fn log(&self) -> Vec<String> {
+        std::mem::take(&mut self.state.borrow_mut().log)
+    }
+}
+
+fn screen() -> Scope {
+    Scope::Screen { display: 0 }
+}
+
+fn notes_only() -> Scope {
+    Scope::App { process: APP, name: "Notes".into() }
+}
+
+fn err(code: &str) -> Result<String, String> {
+    Err(code.into())
+}
+
+#[test]
+fn the_brain_gets_a_frame_before_the_request() {
+    let mut t = Test::new(Mode::DryRun, screen());
+    t.session.ask("do it").unwrap();
+    let kinds: Vec<String> = t.sent().into_iter().map(|(k, _)| k).collect();
+    assert_eq!(kinds, ["session.create", "media.frame.meta", "client.state", "input.text.append"]);
+    assert!(t.session.ask("again").is_err(), "one request at a time");
+}
+
+#[test]
+fn dry_run_and_guide_touch_nothing() {
+    let mut t = Test::started(Mode::DryRun, screen());
+    for line in ["click 150 120 left", "type \"x\"", "press ctrl+s", "open \"mail\"", "drag 1 1 5 5", "hold mouse left"] {
+        assert_eq!(t.line(line), Ok("dry-run".into()), "{line}");
+    }
+    assert!(t.log().is_empty());
+
+    let mut t = Test::started(Mode::Guide, screen());
+    for line in ["click 150 120 left", "type \"x\"", "press a", "open \"mail\"", "move 1 1", "release all"] {
+        assert_eq!(t.line(line), err("mode_unavailable"), "{line}");
+    }
+    assert_eq!(t.line("point 640 400 \"here\""), Ok("overlay".into()));
+    assert_eq!(t.line("say \"look\""), Ok("noop".into()));
+    assert!(t.log().is_empty());
+    assert!(t.seen.contains(&Update::Ink(Ink::Point { x: 640.5, y: 400.5, label: "here".into() })));
+    assert!(t.seen.contains(&Update::Say("look".into())));
+}
+
+#[test]
+fn background_presses_elements_and_sends_keys_to_the_window_it_works_in() {
+    let mut t = Test::started(Mode::Background, screen());
+    assert_eq!(t.line("click 150 120 left"), Ok("ax-press".into()));
+    assert_eq!(t.line("type \"hi\""), Ok("window-keys".into()));
+    assert_eq!(t.line("click 900 700 left"), err("no_element_here"));
+    assert_eq!(t.line("open \"mail\""), Ok("launch".into()));
+    assert_eq!(t.line("press ctrl+n"), Ok("window-keys".into()));
+    assert_eq!(t.line("scroll 300 300 0 700"), Ok("window-keys".into()));
+    assert_eq!(
+        t.log(),
+        ["press Save in Notes", "type \"hi\" in Notes", "open mail", "keys ctrl+n x1 in Mail", "keys pagedown x2 in Notes"]
+    );
+    assert_eq!(t.state.borrow().active, Some(WindowId(1)), "the user's focus did not move");
+    for line in ["click 150 120 right", "double 150 120", "drag 1 1 5 5", "hold shift", "hold mouse left"] {
+        assert_eq!(t.line(line), err("needs_drive"), "{line}");
+    }
+    assert_eq!(t.line("press super+l"), err("blocked_shortcut"));
+    assert_eq!(t.line("open \"nothing\""), err("open_not_found"));
+    assert!(t.log().is_empty());
+}
+
+#[test]
+fn the_brain_hears_which_app_the_work_is_in() {
+    let mut t = Test::started(Mode::Background, screen());
+    t.send_line("open \"mail\"", None);
+    let sent = t.pump();
+    let state = sent.iter().position(|(k, d)| k == "client.state" && d["frontmost_app"] == "Mail").unwrap();
+    let result = sent.iter().position(|(k, _)| k == "computer.command.results").unwrap();
+    assert!(state < result);
+}
+
+#[test]
+fn a_window_out_of_sight_is_shown_to_the_brain_on_its_own() {
+    let mut t = Test::started(Mode::Background, screen());
+    t.state.borrow_mut().windows[1].visible = false;
+    assert_eq!(t.line("open \"mail\""), Ok("launch".into()));
+    std::thread::sleep(130 * MS);
+    t.pump();
+    assert_eq!(t.state.borrow().captures.last().unwrap(), "windows [2]");
+    assert_eq!(t.line("click 150 120 left"), Ok("ax-press".into()));
+    assert_eq!(t.log()[1], "press Save in Mail");
+    t.state.borrow_mut().windows[1].rect.x = 40.0;
+    assert_eq!(t.line("click 150 120 left"), err("stale_target"));
+}
+
+#[test]
+fn clicking_send_asks_first() {
+    let mut t = Test::started(Mode::Background, screen());
+    t.send_line("click 250 120 left", None);
+    assert_eq!(t.result(), None);
+    assert!(matches!(&t.seen.last(), Some(Update::Ask { question, .. }) if question == "press \"Send\""));
+    assert!(t.log().is_empty());
+    t.session.answer("local-c1", false).unwrap();
+    assert_eq!(t.result(), Some(err("not_confirmed")));
+
+    t.send_line("click 250 120 left", None);
+    assert_eq!(t.result(), None);
+    t.session.answer("local-c2", true).unwrap();
+    assert_eq!(t.result(), Some(Ok("ax-press".into())));
+    assert_eq!(t.log(), ["press Send in Notes"]);
+
+    t.emit("confirm.request", json!({"confirm_id": "k", "cmd_id": "c3", "summary": "click", "countdown_s": 60}));
+    t.pump();
+    t.session.answer("k", true).unwrap();
+    assert_eq!(t.line("click 250 120 left"), Ok("ax-press".into()), "the brain already asked");
+}
+
+#[test]
+fn one_app_only_never_leaves_the_app() {
+    let mut t = Test::new(Mode::Background, notes_only());
+    t.state.borrow_mut().active = Some(WindowId(2));
+    t.session.ask("do it").unwrap();
+    t.session.step(MS).unwrap();
+    let sent = t.sent();
+    let find = |kind: &str| sent.iter().find(|(k, _)| k == kind).unwrap().1.clone();
+    assert_eq!(find("session.create")["target_app"], "Notes");
+    assert_eq!(find("session.create")["capture"], "app");
+    let table = find("ax.elements");
+    assert_eq!(table["elements"].as_array().unwrap().len(), 3);
+    assert_eq!(t.state.borrow().captures, ["windows [1]"]);
+
+    assert_eq!(t.line("open \"mail\""), err("off_target_app"));
+    assert_eq!(t.line("open \"notes\""), Ok("launch".into()));
+    let id = table["table"].as_str().unwrap().to_string();
+    assert_eq!(t.line_on("press #1", Some((&id, 1))), Ok("ax-press".into()));
+    assert_eq!(t.line_on("type #3 \"yo\"", Some((&id, 3))), Ok("ax-insert".into()));
+    assert_eq!(t.log(), ["press Save in Notes", "insert \"yo\" into Body in Notes"]);
+    assert_eq!(t.line_on("press #2", Some((&id, 1))), err("bad_command"));
+    t.state.borrow_mut().elements[0].name = "Delete".into();
+    assert_eq!(t.line_on("press #1", Some((&id, 1))), err("stale_target"));
+    t.state.borrow_mut().elements.remove(0);
+    assert_eq!(t.line_on("press #1", Some((&id, 1))), err("stale_target"));
+    assert!(t.log().is_empty());
+
+    t.state.borrow_mut().gone.push(APP);
+    std::thread::sleep(260 * MS);
+    let sent = t.pump();
+    assert!(sent.iter().any(|(k, _)| k == "computer.input.nack"));
+    assert!(t.seen.contains(&Update::Error("Notes was closed".into())));
+    assert!(!t.session.running());
+}
+
+#[test]
+fn another_apps_name_stays_private_with_one_app_only() {
+    let mut t = Test::started(Mode::Drive, notes_only());
+    assert_eq!(t.state.borrow().active, Some(WindowId(1)), "driving one app brings it forward");
+    t.state.borrow_mut().active = Some(WindowId(2));
+    assert_eq!(t.line("type \"secret\""), err("off_target_window"));
+    assert_eq!(t.line("click 150 120 left"), Ok("virtual-input".into()));
+    let top = window(3, 20, "Mail", RECT);
+    t.state.borrow_mut().windows.insert(0, top);
+    assert_eq!(t.line("click 150 120 left"), err("off_target_window"), "something covers it");
+    std::thread::sleep(260 * MS);
+    let names: Vec<Value> =
+        t.pump().into_iter().filter(|(k, _)| k == "client.state").map(|(_, d)| d["frontmost_app"].clone()).collect();
+    assert!(names.iter().all(Value::is_null), "{names:?}");
+}
+
+#[test]
+fn drive_uses_real_input_and_keeps_off_shortcuts_and_its_own_panel() {
+    let mut t = Test::started(Mode::Drive, screen());
+    assert_eq!(t.line("click 150 120 left"), Ok("virtual-input".into()));
+    assert_eq!(t.log(), ["move to 150 120", "left button down", "left button up"]);
+    assert_eq!(t.line("press alt+tab"), err("blocked_shortcut"));
+    assert_eq!(t.line("hold alt"), Ok("virtual-input".into()));
+    assert_eq!(t.line("press tab"), err("blocked_shortcut"), "held keys count");
+    assert_eq!(t.line("hold super"), err("blocked_shortcut"));
+    t.state.borrow_mut().panels = vec![Rect { x: 0.0, y: 0.0, w: 50.0, h: 50.0 }];
+    assert_eq!(t.line("click 10 10 left"), err("own_window"));
+    assert_eq!(t.line("drag 150 120 10 10"), err("own_window"));
+    assert_eq!(t.state.borrow().held, ["alt"]);
+    t.emit("computer.label.updated", json!({"label": "Listening"}));
+    t.pump();
+    assert!(t.state.borrow().held.is_empty(), "nothing stays held after a run");
+}
+
+#[test]
+fn drive_needs_permission() {
+    let cfg = Config {
+        client: "test".into(),
+        mode: Mode::Drive,
+        scope: screen(),
+        drive_consent: false,
+        confirmations: true,
+    };
+    let (client, _brain) = mem_pair();
+    assert!(Session::open(cfg, client, FakeDesktop::default(), Abort::default(), MS).is_err());
+}
+
+#[test]
+fn taking_over_stops_in_the_middle_of_a_step() {
+    let mut t = Test::started(Mode::Drive, screen());
+    t.state.borrow_mut().held = vec!["shift".into()];
+    t.state.borrow_mut().interrupt_next_post = Some(StopReason::UserInput);
+    t.send_line("drag 150 120 400 300", None);
+    let sent = t.pump();
+    assert!(t.log().is_empty());
+    let nack = &sent.iter().find(|(k, _)| k == "computer.input.nack").unwrap().1;
+    assert_eq!((&nack["scope"], &nack["released"]), (&json!("user-input"), &json!(["shift"])));
+    let result = &sent.iter().find(|(k, _)| k == "computer.command.results").unwrap().1;
+    assert_eq!(result["results"][0]["error"], "interrupted");
+    assert!(!t.session.running());
+    assert_eq!(t.line("click 150 120 left"), err("interrupted"), "sent before the brain heard");
+    assert!(t.log().is_empty());
+
+    t.emit("computer.label.updated", json!({"label": "Paused"}));
+    t.session.ask("go on").unwrap();
+    t.pump();
+    assert_eq!(t.line("click 150 120 left"), Ok("virtual-input".into()));
+}
+
+#[test]
+fn stop_ends_waits_and_questions() {
+    let mut t = Test::started(Mode::Background, screen());
+    t.send_line("wait 10000", None);
+    assert_eq!(t.result(), None);
+    t.abort.trip(StopReason::Escape);
+    let sent = t.pump();
+    let nack = &sent.iter().find(|(k, _)| k == "computer.input.nack").unwrap().1;
+    assert_eq!((&nack["scope"], &nack["cmd_ids"]), (&json!("escape"), &json!(["c1"])));
+    assert!(t.seen.contains(&Update::Finished { ok: false, summary: "Stopped".into() }));
+    let late = json!({"confirm_id": "late", "summary": "x", "countdown_s": 60});
+    t.emit("confirm.request", late);
+    let sent = t.pump();
+    let reply = &sent.iter().find(|(k, _)| k == "confirm.reply").unwrap().1;
+    assert_eq!(reply["approved"], false);
+}
+
+#[test]
+fn waits_do_not_stop_the_frames() {
+    let mut t = Test::started(Mode::Background, screen());
+    t.send_line("wait 400", None);
+    t.pump();
+    let before = t.frame;
+    std::thread::sleep(260 * MS);
+    t.state.borrow_mut().screen = 7;
+    assert_eq!(t.result(), None);
+    assert!(t.frame > before);
+    std::thread::sleep(160 * MS);
+    assert_eq!(t.result(), Some(Ok("noop".into())));
+}
+
+#[test]
+fn an_unchanged_screen_is_sent_only_as_a_heartbeat() {
+    let mut t = Test::started(Mode::Background, screen());
+    let before = t.frame;
+    std::thread::sleep(260 * MS);
+    t.pump();
+    assert_eq!(t.frame, before);
+    std::thread::sleep(700 * MS);
+    t.pump();
+    assert_eq!(t.frame, before + 1);
+}
+
+#[test]
+fn the_end_of_a_task_reaches_the_user() {
+    let mut t = Test::started(Mode::Background, screen());
+    t.emit("task.updated", json!({"task_id": 1, "state": "done", "title": "do it", "notes": ["saved it"]}));
+    t.emit("computer.label.updated", json!({"label": "Listening"}));
+    t.pump();
+    let ends: Vec<_> = t.seen.iter().filter(|u| matches!(u, Update::Finished { .. })).collect();
+    assert_eq!(ends, [&Update::Finished { ok: true, summary: "saved it".into() }]);
+
+    t.session.ask("another").unwrap();
+    t.emit("error", json!({"code": "bad_event", "message": "busy"}));
+    t.pump();
+    assert!(!t.session.running(), "a refused request is over");
+    let captures = t.state.borrow().captures.len();
+    std::thread::sleep(300 * MS);
+    t.pump();
+    assert_eq!(t.state.borrow().captures.len(), captures, "nothing is captured while idle");
+}
+

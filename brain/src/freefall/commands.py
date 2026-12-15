@@ -514,26 +514,43 @@ def grid_len_to_px(value: int, size: int) -> int:
 
 
 def format_command(cmd: Command) -> str:
-    """Canonical line for a pointer command (used after a coordinate change)."""
+    """The one strict spelling of a command. The app's parser accepts nothing
+    else, however loosely the model wrote the line."""
     a = cmd.args
-    if cmd.verb in {"move", "double"}:
-        return f"{cmd.verb} {a['x']} {a['y']}"
-    if cmd.verb == "click":
-        tail = f" {a['button']}" + (f" x{a['count']}" if a["count"] > 1 else "")
-        return f"click {a['x']} {a['y']}{tail}"
-    if cmd.verb == "drag":
-        return f"drag {a['x1']} {a['y1']} {a['x2']} {a['y2']}"
-    if cmd.verb == "scroll":
+    verb = cmd.verb
+    if verb in {"move", "double"}:
+        return f"{verb} {a['x']} {a['y']}"
+    if verb == "click":
+        return f"click {a['x']} {a['y']} {a['button']}" + (f" x{a['count']}" if a["count"] > 1 else "")
+    if verb in {"drag", "arrow"}:
+        return f"{verb} {a['x1']} {a['y1']} {a['x2']} {a['y2']}"
+    if verb == "scroll":
         return f"scroll {a['x']} {a['y']} {a['dx']} {a['dy']}"
-    if cmd.verb in {"inspect", "highlight"}:
-        return f"{cmd.verb} {a['x']} {a['y']} {a['w']} {a['h']}"
-    if cmd.verb == "point_at":
-        return f"point {a['x']} {a['y']}" + (f" {quote(a['label'])}" if a.get("label") else "")
-    if cmd.verb == "circle":
+    if verb in {"inspect", "highlight"}:
+        return f"{verb} {a['x']} {a['y']} {a['w']} {a['h']}"
+    if verb == "circle":
         return f"circle {a['x']} {a['y']} {a['r']}"
-    if cmd.verb == "arrow":
-        return f"arrow {a['x1']} {a['y1']} {a['x2']} {a['y2']}"
-    return cmd.raw
+    if verb == "point_at":
+        return f"point {a['x']} {a['y']}" + (f" {quote(a['label'])}" if a.get("label") else "")
+    if verb == "el_point":
+        return f"point #{a['el']}" + (f" {quote(a['label'])}" if a.get("label") else "")
+    if verb == "el_press":
+        return f"press #{a['el']}"
+    if verb == "el_focus":
+        return f"focus #{a['el']}"
+    if verb == "el_type":
+        return f"type #{a['el']} {quote(a['text'])}"
+    if verb in STRING_VERBS:
+        return f"{verb} {quote(a['text'])}"
+    if verb == "press":
+        return "press " + "+".join(a["keys"])
+    if verb in {"hold", "release"}:
+        return f"{verb} {a['key']}" + (f" {a['button']}" if a["key"] == "mouse" else "")
+    if verb == "wait":
+        return f"wait {a['ms']}"
+    if verb == "task":
+        return f"task {a['op']} " + (quote(a["text"]) if a["op"] == "add" else str(a["id"]))
+    return verb
 
 
 def grid_to_frame(cmd: Command, width: int, height: int) -> Command:

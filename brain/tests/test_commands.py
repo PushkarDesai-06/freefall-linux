@@ -90,3 +90,32 @@ def test_code_fences_and_flush():
     out = parse_all(text)
     assert [c.verb for c in out] == ["click", "press", "done"]
     assert [c.index for c in out] == [0, 1, 2]
+
+
+def test_every_command_has_one_strict_spelling():
+    from freefall.commands import format_command
+
+    table = type("T", (), {"table": "t1", "get": lambda self, n: {"role": "button", "title": "Go", "x": 1, "y": 1, "w": 2, "h": 2}})()
+    for loose, strict in {
+        "click(10, 20)": "click 10 20 left",
+        "rightclick 10 20": "click 10 20 right",
+        "DoubleClick 3,4": "double 3 4",
+        "click 1.6 2 x2": "click 2 2 left x2",
+        "say hello there": 'say "hello there"',
+        "type 'a\"b'": 'type "a\\"b"',
+        "key Cmd+Shift+Enter": "press super+shift+return",
+        "hold mouse": "hold mouse left",
+        "release mouse right": "release mouse right",
+        "release ALL": "release all",
+        "hold Control": "hold ctrl",
+        "ink circle 5 6 7": "circle 5 6 7",
+        "point 5 6: 'Here'": 'point 5 6 "Here"',
+        "click #3": "press #3",
+        'type #3: "x"': 'type #3 "x"',
+        "sleep 250": "wait 250",
+        'task add "b"': 'task add "b"',
+        "task done 4": "task done 4",
+        "clear": "clear",
+        "open 'Text Editor'": 'open "Text Editor"',
+    }.items():
+        assert format_command(parse_line(loose, width=100, height=100, elements=table)) == strict, loose

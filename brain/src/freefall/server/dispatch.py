@@ -8,7 +8,7 @@ from PIL import Image
 
 from ..brain.loop import Brain
 from ..clock import ActionTiming
-from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
+from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, format_command, parse_line
 from ..safety.gate import SafetyGate
 from ..safety.killswitch import KillSwitch
 from ..sink import ExecResult, Held
@@ -153,7 +153,7 @@ class WireSink:
             await s.publish_tasks()
         if stale(cmd, frame, s.ring.newest() or frame, s.clock.now()):
             return ExecResult(cmd, error="stale_target")
-        item = dict(cmd_id=s.cmd_id, line=cmd.raw, seq=frame.seq, frame_seq=frame.seq, mode=s.mode)
+        item = dict(cmd_id=s.cmd_id, line=format_command(cmd), seq=frame.seq, frame_seq=frame.seq, mode=s.mode)
         if point := target(cmd, frame):
             item["target"] = point
         if cmd.verb in ELEMENT_REF_VERBS:

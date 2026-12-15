@@ -245,7 +245,7 @@
         "turn": {"type": "string"},
         "frame_seq": {"type": "integer", "minimum": 0}
       },
-      "examples": [{"cmds": [{"cmd_id": "0001", "line": "click 640 360", "seq": 17, "frame_seq": 17, "mode": "dry-run", "target": {"x": 640, "y": 360, "display": 1}}]}]
+      "examples": [{"cmds": [{"cmd_id": "0001", "line": "click 640 360 left", "seq": 17, "frame_seq": 17, "mode": "dry-run", "target": {"x": 640, "y": 360, "display": 1}}]}]
     },
     "WireCommand": {
       "x-direction": "brain-to-client",

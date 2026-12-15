@@ -6,6 +6,7 @@ import json
 import math
 import struct
 import uuid
+from functools import partial
 from io import BytesIO
 
 from PIL import Image
@@ -84,10 +85,10 @@ class Session:
         envelope = dict(type=kind, id="evt_" + uuid.uuid4().hex, session=self.id, ts=self.clock.now(), data=data)
         await self.ws.send(json.dumps(envelope, allow_nan=False))
 
-    async def label(self, value):
+    async def label(self, value, always=False):
         if value in ("Paused", "Listening"):
             self.held.clear()
-        if value != self.status:
+        if always or value != self.status:
             self.status = value
             await self.emit("computer.label.updated", label=value)
 
@@ -304,22 +305,20 @@ class Session:
             self.telemetry.event("task_start", task_id=t.id, mode=self.mode, instant=intent.kind if intent else None)
         self.stopped.discard(t.id)
         self.current = t.id
-        work = self.run_instant(b, t, intent) if intent else self.plan(b, t)
+        work = partial(self.run_instant, b, t, intent) if intent else partial(self.plan, b, t)
         self.job = asyncio.create_task(self.run_job(t, work))
         return self.describe(t)
 
     async def run_job(self, t, work):
         try:
             async with asyncio.timeout(self.cfg.max_seconds):
-                await work
+                await work()
         except TimeoutError:
             await self.fail(t, "timeout", "The task ran out of time")
         except instant.InstantError as exc:
             await self.fail(t, "instant", str(exc))
         except Exception as exc:
             await self.fail(t, "task", redact(f"The task failed: {exc}"))
-        finally:
-            work.close()
         self.tasks.done(t.id)
         self.current = None
         await self.publish_tasks()
@@ -403,7 +402,8 @@ class Session:
         finally:
             self.stopping = False
         if notify:
-            await self.label("Paused")
+            # One "Paused" for every stop: the app waits for it before the next task.
+            await self.label("Paused", always=True)
             await self.publish_tasks()
 
     async def close(self):

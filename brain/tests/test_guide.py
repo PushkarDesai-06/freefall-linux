@@ -242,7 +242,7 @@ def test_where_do_i_search_points_at_the_search_field(monkeypatch):
             for _ in range(2):
                 c = (await until(ws, "computer.commands"))["cmds"][0]
                 await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
-            assert c["line"] == "point #2" and c["element"]["n"] == 2
+            assert c["line"] == 'point #2 "Search"' and c["element"]["n"] == 2
             await until(ws, "task.updated", state="done")
             follow = planner.calls[1]["messages"][1].content
             assert "User asked: 'where do I search'" in follow and "Type your search" in follow
