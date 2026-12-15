@@ -1,0 +1,291 @@
+//! Hyprland over its control socket: windows, monitors, shortcuts, and keys
+//! sent to one window.
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use freefall_core::desktop::{Rect, WindowId};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+#[derive(Clone)]
+pub struct Hypr {
+    socket: PathBuf,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct Workspace {
+    pub id: i64,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Monitor {
+    pub id: i64,
+    pub name: String,
+    pub width: f64,
+    pub height: f64,
+    pub x: f64,
+    pub y: f64,
+    pub scale: f64,
+    pub transform: u32,
+    pub active_workspace: Workspace,
+    pub special_workspace: Workspace,
+    #[serde(default)]
+    pub focused: bool,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+impl Monitor {
+    /// The monitor's place on the desktop, in points.
+    pub fn rect(&self) -> Rect {
+        let (w, h) = if self.transform % 2 == 1 { (self.height, self.width) } else { (self.width, self.height) };
+        Rect { x: self.x, y: self.y, w: (w / self.scale).round(), h: (h / self.scale).round() }
+    }
+
+    fn shows(&self, workspace: i64) -> bool {
+        self.active_workspace.id == workspace || (self.special_workspace.id != 0 && self.special_workspace.id == workspace)
+    }
+}
+
+#[derive(Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Client {
+    pub address: String,
+    pub mapped: bool,
+    pub hidden: bool,
+    pub at: [f64; 2],
+    pub size: [f64; 2],
+    pub workspace: Workspace,
+    pub floating: bool,
+    pub pinned: bool,
+    pub fullscreen: i64,
+    pub monitor: i64,
+    pub class: String,
+    pub initial_class: String,
+    pub title: String,
+    pub pid: i64,
+    pub xwayland: bool,
+}
+
+impl Client {
+    pub fn id(&self) -> Option<WindowId> {
+        u64::from_str_radix(self.address.strip_prefix("0x")?, 16).ok().map(WindowId)
+    }
+
+    pub fn rect(&self) -> Rect {
+        Rect { x: self.at[0], y: self.at[1], w: self.size[0], h: self.size[1] }
+    }
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct Bind {
+    pub modmask: u32,
+    pub key: String,
+    pub keycode: u32,
+    pub mouse: bool,
+    pub submap: String,
+}
+
+#[derive(Deserialize)]
+struct Layer {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    namespace: String,
+    pid: i64,
+}
+
+#[derive(Deserialize)]
+struct Layers {
+    levels: std::collections::HashMap<String, Vec<Layer>>,
+}
+
+#[derive(Deserialize)]
+struct Keyboard {
+    main: bool,
+    active_layout_index: u32,
+}
+
+#[derive(Deserialize)]
+struct Devices {
+    keyboards: Vec<Keyboard>,
+}
+
+#[derive(Deserialize)]
+struct Cursor {
+    x: f64,
+    y: f64,
+}
+
+#[derive(Deserialize)]
+struct Locked {
+    locked: bool,
+}
+
+/// A Lua string literal. JSON's escapes are not all Lua's, so every byte
+/// outside a small safe set is written as `\ddd`.
+pub fn lua_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b" _-./:=+,@%".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("\\{b:03}"));
+        }
+    }
+    out.push('"');
+    out
+}
+
+impl Hypr {
+    pub fn connect() -> Result<Hypr, String> {
+        let signature = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
+            .map_err(|_| "Freefall needs Hyprland, and this session is not running it")?;
+        let runtime = std::env::var("XDG_RUNTIME_DIR").map_err(|_| "XDG_RUNTIME_DIR is not set")?;
+        let hypr = Hypr { socket: PathBuf::from(runtime).join("hypr").join(signature).join(".socket.sock") };
+        hypr.json::<serde_json::Value>("version")?;
+        Ok(hypr)
+    }
+
+    fn request(&self, text: &str) -> Result<String, String> {
+        let talk = || -> std::io::Result<String> {
+            let mut socket = UnixStream::connect(&self.socket)?;
+            let limit = Some(Duration::from_secs(3));
+            socket.set_read_timeout(limit)?;
+            socket.set_write_timeout(limit)?;
+            socket.write_all(text.as_bytes())?;
+            let mut answer = Vec::new();
+            socket.read_to_end(&mut answer)?;
+            Ok(String::from_utf8_lossy(&answer).into_owned())
+        };
+        talk().map_err(|e| format!("Hyprland did not answer: {e}"))
+    }
+
+    fn json<T: DeserializeOwned>(&self, what: &str) -> Result<T, String> {
+        let answer = self.request(&format!("j/{what}"))?;
+        serde_json::from_str(&answer).map_err(|e| format!("Hyprland's {what}: {e}"))
+    }
+
+    /// Run a Lua statement inside Hyprland. Callers build it only from
+    /// checked numbers, fixed names and `lua_string`.
+    pub fn eval(&self, code: &str) -> Result<(), String> {
+        let answer = self.request(&format!("/eval {code}"))?;
+        match answer.trim() {
+            "ok" | "" => Ok(()),
+            other => Err(format!("Hyprland refused: {}", other.chars().take(200).collect::<String>())),
+        }
+    }
+
+    pub fn uses_lua(&self) -> bool {
+        self.request("/eval local _ = 1").is_ok_and(|a| a.trim() == "ok")
+    }
+
+    pub fn monitors(&self) -> Result<Vec<Monitor>, String> {
+        Ok(self.json::<Vec<Monitor>>("monitors")?.into_iter().filter(|m| !m.disabled && m.scale > 0.0).collect())
+    }
+
+    /// Every mapped window, topmost first, and whether it is showing.
+    pub fn clients(&self, monitors: &[Monitor]) -> Result<Vec<(Client, bool)>, String> {
+        let clients: Vec<Client> = self.json("clients")?;
+        let special = |c: &Client| monitors.iter().any(|m| m.special_workspace.id == c.workspace.id);
+        let mut shown: Vec<(usize, Client, bool)> = clients
+            .into_iter()
+            .enumerate()
+            .filter(|(_, c)| c.mapped && !c.hidden && c.pid > 0)
+            .map(|(i, c)| {
+                let showing = c.pinned || monitors.iter().any(|m| m.shows(c.workspace.id));
+                (i, c, showing)
+            })
+            .collect();
+        shown.sort_by_key(|(i, c, _)| {
+            std::cmp::Reverse((c.workspace.id != 0 && special(c), c.pinned, c.fullscreen > 1, c.floating, *i))
+        });
+        Ok(shown.into_iter().map(|(_, c, showing)| (c, showing)).collect())
+    }
+
+    pub fn active(&self) -> Option<WindowId> {
+        #[derive(Deserialize)]
+        struct Active {
+            address: String,
+        }
+        let active: Active = self.json("activewindow").ok()?;
+        u64::from_str_radix(active.address.strip_prefix("0x")?, 16).ok().map(WindowId)
+    }
+
+    pub fn binds(&self) -> Vec<Bind> {
+        self.json("binds").unwrap_or_default()
+    }
+
+    pub fn cursor(&self) -> Option<(f64, f64)> {
+        self.json::<Cursor>("cursorpos").ok().map(|c| (c.x, c.y))
+    }
+
+    pub fn locked(&self) -> bool {
+        self.json::<Locked>("locked").is_ok_and(|l| l.locked)
+    }
+
+    pub fn layout_index(&self) -> u32 {
+        let devices: Option<Devices> = self.json("devices").ok();
+        devices.and_then(|d| d.keyboards.into_iter().find(|k| k.main)).map_or(0, |k| k.active_layout_index)
+    }
+
+    /// Where the layer surfaces of this process with that namespace are.
+    pub fn own_layers(&self, namespace: &str) -> Vec<Rect> {
+        let me = std::process::id() as i64;
+        let all: std::collections::HashMap<String, Layers> = self.json("layers").unwrap_or_default();
+        all.into_values()
+            .flat_map(|l| l.levels.into_values().flatten())
+            .filter(|l| l.namespace == namespace && l.pid == me)
+            .map(|l| Rect { x: l.x, y: l.y, w: l.w, h: l.h })
+            .collect()
+    }
+
+    pub fn focus(&self, window: WindowId) -> Result<(), String> {
+        self.eval(&format!("hl.dispatch(hl.dsp.focus({{window=\"address:{:#x}\"}}))", window.0))
+    }
+
+    /// Press keys in one window without moving the focus. `strokes`: XKB
+    /// keycode and modifier names.
+    pub fn send_keys(&self, window: WindowId, strokes: &[(u32, String)]) -> Result<(), String> {
+        let code: Vec<String> = strokes
+            .iter()
+            .map(|(keycode, mods)| {
+                format!(
+                    "hl.dispatch(hl.dsp.send_shortcut({{mods=\"{mods}\",key=\"code:{keycode}\",window=\"address:{:#x}\"}}))",
+                    window.0
+                )
+            })
+            .collect();
+        self.eval(&code.join(" "))
+    }
+
+    pub fn launch(&self, command: &str, take_focus: bool) -> Result<(), String> {
+        let rules = if take_focus { "" } else { ", {no_initial_focus=true}" };
+        self.eval(&format!("hl.exec_cmd({}{rules})", lua_string(command)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lua_strings_cannot_be_broken_out_of() {
+        assert_eq!(lua_string("gtk-launch org.gnome.TextEditor"), "\"gtk-launch org.gnome.TextEditor\"");
+        assert_eq!(lua_string("a\"b\\c\n]]é"), "\"a\\034b\\092c\\010\\093\\093\\195\\169\"");
+    }
+
+    #[test]
+    fn a_rotated_monitor_is_as_tall_as_it_was_wide() {
+        let json = r#"{"id":0,"name":"X","width":1920,"height":1080,"x":10,"y":0,"scale":1.25,"transform":1,
+            "activeWorkspace":{"id":1},"specialWorkspace":{"id":0}}"#;
+        let m: Monitor = serde_json::from_str(json).unwrap();
+        assert_eq!(m.rect(), Rect { x: 10.0, y: 0.0, w: 864.0, h: 1536.0 });
+        assert!(m.shows(1) && !m.shows(0));
+    }
+}

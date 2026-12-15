@@ -1,0 +1,358 @@
+//! The Linux desktop as a session sees it: Hyprland for windows and window
+//! keys, AT-SPI for buttons and fields, Wayland for pictures and Drive input.
+
+use std::time::{Duration, Instant};
+
+use freefall_core::abort::{Abort, INTERRUPTED};
+use freefall_core::desktop::*;
+use freefall_core::plan::InputEvent;
+use freefall_core::protocol::DisplayInfo;
+
+use super::access::{Access, Awake};
+use super::apps::{Apps, Target};
+use super::hypr::{Bind, Client, Hypr, Monitor};
+use super::keys::{self, Layout};
+use super::picture::{compose, sent_size};
+use super::process;
+use super::wayland::Wayland;
+
+pub const PANEL_NAMESPACE: &str = "freefall-panel";
+const OPEN_LIMIT: Duration = Duration::from_secs(10);
+const KEYS_AT_ONCE: usize = 10;
+
+pub struct Linux {
+    hypr: Hypr,
+    wayland: Wayland,
+    access: Option<Access>,
+    _awake: Awake,
+    apps: Apps,
+    binds: Vec<Bind>,
+    layout: Option<(String, u32, Layout)>,
+    /// The field last put to use, for apps that only call a field focused
+    /// while their window is.
+    field: Option<(WindowId, Handle)>,
+    abort: Abort,
+}
+
+impl Linux {
+    pub fn connect(abort: Abort) -> Result<Linux, String> {
+        let hypr = Hypr::connect()?;
+        if !hypr.uses_lua() {
+            return Err("Freefall needs Hyprland 0.56 or newer with a Lua configuration".into());
+        }
+        Ok(Linux {
+            wayland: Wayland::connect()?,
+            _awake: Awake::new(),
+            // Without it the agent still works through the keyboard.
+            access: Access::connect().ok(),
+            apps: Apps::installed(),
+            binds: hypr.binds(),
+            hypr,
+            layout: None,
+            field: None,
+            abort,
+        })
+    }
+
+    fn monitors(&self) -> Vec<Monitor> {
+        self.hypr.monitors().unwrap_or_default()
+    }
+
+    fn places(&self) -> Vec<(String, Rect)> {
+        self.monitors().into_iter().map(|m| (m.name.clone(), m.rect())).collect()
+    }
+
+    fn window(&self, client: &Client, visible: bool) -> Option<Window> {
+        let pid = u32::try_from(client.pid).ok()?;
+        let app = self.apps.of_window(&client.class, &client.initial_class).map(|a| a.name.clone());
+        Some(Window {
+            id: client.id()?,
+            process: Process { pid, started: process::started(pid)? },
+            app: app.unwrap_or_else(|| client.class.clone()),
+            title: client.title.clone(),
+            rect: client.rect(),
+            display: u32::try_from(client.monitor).unwrap_or(0),
+            visible,
+            workspace: client.workspace.id,
+        })
+    }
+
+    fn access(&mut self) -> Result<&mut Access, String> {
+        if self.access.is_none() {
+            self.access = Some(Access::connect()?);
+        }
+        self.access.as_mut().ok_or_else(|| "no accessibility".into())
+    }
+
+    fn layout(&mut self) -> &Layout {
+        let group = self.hypr.layout_index();
+        let keymap = self.wayland.keymap().unwrap_or_default();
+        let current = self.layout.as_ref().is_some_and(|(text, g, _)| *text == keymap && *g == group);
+        if !current {
+            let layout = Layout::from_keymap(&keymap, group).unwrap_or_else(Layout::us);
+            self.layout = Some((keymap, group, layout));
+        }
+        &self.layout.as_ref().expect("just set").2
+    }
+
+    fn strokes(&mut self, text: &str) -> Option<Vec<(u32, String)>> {
+        let layout = self.layout();
+        text.chars().map(|c| layout.char(c).map(|(code, mods)| (code, keys::modifier_names(mods)))).collect()
+    }
+
+    fn still_there(&mut self, window: WindowId) -> bool {
+        self.windows().iter().any(|w| w.id == window)
+    }
+
+    fn send(&mut self, window: &Window, strokes: &[(u32, String)]) -> Result<&'static str, String> {
+        for batch in strokes.chunks(KEYS_AT_ONCE) {
+            self.abort.check()?;
+            self.hypr.send_keys(window.id, batch).map_err(|e| format!("input_failed: {e}"))?;
+            if strokes.len() > KEYS_AT_ONCE {
+                self.abort.sleep(Duration::from_millis(12))?;
+            }
+        }
+        Ok("window-keys")
+    }
+
+    fn new_window(&mut self, before: &[Window], wanted: impl Fn(&Client) -> bool) -> Result<Option<WindowId>, String> {
+        let end = Instant::now() + OPEN_LIMIT;
+        let mut other_since: Option<(Instant, WindowId)> = None;
+        while Instant::now() < end {
+            self.abort.sleep(Duration::from_millis(60))?;
+            let clients = self.hypr.clients(&self.monitors()).unwrap_or_default();
+            let fresh = |c: &Client| c.id().is_some_and(|id| before.iter().all(|w| w.id != id));
+            if let Some((client, _)) = clients.iter().find(|(c, _)| fresh(c) && wanted(c)) {
+                return Ok(client.id());
+            }
+            // A program may open its window under a name its launcher does
+            // not mention. Give the expected one a moment to come first.
+            match other_since {
+                Some((since, id)) if since.elapsed() > Duration::from_millis(1200) => return Ok(Some(id)),
+                Some(_) => {}
+                None => {
+                    other_since = clients.iter().find(|(c, _)| fresh(c)).and_then(|(c, _)| Some((Instant::now(), c.id()?)))
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// One word of a `sh` command line.
+fn shell_word(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+impl Desktop for Linux {
+    fn name(&self) -> &'static str {
+        "hyprland"
+    }
+
+    fn displays(&mut self) -> Vec<DisplayInfo> {
+        let info = |m: Monitor| {
+            let r = m.rect();
+            let id = u32::try_from(m.id).ok()?;
+            Some(DisplayInfo { id, width_pt: r.w, height_pt: r.h, scale: m.scale, origin: [r.x, r.y] })
+        };
+        self.monitors().into_iter().filter_map(info).collect()
+    }
+
+    fn windows(&mut self) -> Vec<Window> {
+        let clients = self.hypr.clients(&self.monitors()).unwrap_or_default();
+        clients.iter().filter_map(|(client, visible)| self.window(client, *visible)).collect()
+    }
+
+    fn active(&mut self) -> Option<WindowId> {
+        self.hypr.active()
+    }
+
+    fn pointer(&mut self) -> Option<(f64, f64)> {
+        self.hypr.cursor()
+    }
+
+    fn own_panels(&mut self) -> Vec<Rect> {
+        self.hypr.own_layers(PANEL_NAMESPACE)
+    }
+
+    fn running(&self, p: Process) -> bool {
+        process::started(p.pid) == Some(p.started)
+    }
+
+    fn capture_display(&mut self, display: u32) -> Result<Frame, String> {
+        if self.hypr.locked() {
+            return Err("the screen is locked".into());
+        }
+        let monitor = self.monitors().into_iter().find(|m| m.id == display as i64).ok_or("that display is gone")?;
+        let picture = self.wayland.capture_screen(&monitor.name)?;
+        let (w, h) = sent_size(picture.width as f64, picture.height as f64);
+        picture.scaled(w, h).into_frame()
+    }
+
+    fn capture_windows(&mut self, windows: &[Window], region: Rect) -> Result<Frame, String> {
+        if self.hypr.locked() {
+            return Err("the screen is locked".into());
+        }
+        let mut parts = Vec::new();
+        for window in windows {
+            match self.wayland.capture_window(window.id.0) {
+                Ok(picture) => parts.push((window.rect, picture)),
+                Err(_) if windows.len() > 1 && !self.still_there(window.id) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        compose(&parts, region).into_frame()
+    }
+
+    fn elements(&mut self, window: &Window) -> Result<Vec<Element>, String> {
+        self.access()?.elements(window)
+    }
+
+    fn element_at(&mut self, window: &Window, x: f64, y: f64) -> Result<Option<Element>, String> {
+        self.access()?.element_at(window, x, y)
+    }
+
+    fn reread(&mut self, window: &Window, handle: &Handle) -> Result<Option<Element>, String> {
+        self.access()?.reread(window, handle)
+    }
+
+    fn act(&mut self, window: &Window, element: &Element, action: &ElementAction) -> Result<&'static str, String> {
+        self.abort.check()?;
+        match action {
+            ElementAction::Focus => {
+                let focused = self.access()?.focus(&element.handle);
+                self.field = Some((window.id, element.handle.clone()));
+                if focused { Ok("ax-focus") } else { Err("no_element_here: it cannot be focused".into()) }
+            }
+            ElementAction::Press => {
+                if self.access()?.press(&element.handle) {
+                    return Ok("ax-press");
+                }
+                // No action to call: do what a keyboard user would.
+                if !self.access()?.can_focus(&element.handle) || !self.access()?.focus(&element.handle) {
+                    return Err("no_element_here: it cannot be pressed".into());
+                }
+                let key = if matches!(element.role, "row" | "link" | "cell") { "return" } else { "space" };
+                self.press_in(window, &[key.to_string()], 1)
+            }
+            ElementAction::Insert(text) => {
+                self.access()?.focus(&element.handle);
+                self.field = Some((window.id, element.handle.clone()));
+                if !text.contains('\n') && self.access()?.insert(&element.handle, text) {
+                    return Ok("ax-insert");
+                }
+                if element.role != "field" && element.role != "combobox" {
+                    return Err("not_editable".into());
+                }
+                self.type_in(window, text)
+            }
+        }
+    }
+
+    fn takes_shortcut(&mut self, combo: &[String]) -> bool {
+        let mask = |skip: usize| {
+            combo.iter().enumerate().filter(|(i, _)| *i != skip).filter_map(|(_, k)| keys::modifier(k)).fold(0, |a, b| a | b)
+        };
+        let all_modifiers = keys::SHIFT | keys::CTRL | keys::ALT | keys::SUPER;
+        let taken = |i: usize, bind: &Bind| {
+            let same_mods = bind.modmask & all_modifiers == mask(i);
+            !bind.mouse && bind.submap.is_empty() && same_mods && keys::same_key(&bind.key, bind.keycode, &combo[i])
+        };
+        (0..combo.len()).any(|i| self.binds.iter().any(|b| taken(i, b)))
+    }
+
+    fn press_in(&mut self, window: &Window, keys: &[String], times: u32) -> Result<&'static str, String> {
+        let (code, mods) = self.layout().combo(keys).ok_or("bad_command: no such key")?;
+        let stroke = (code, keys::modifier_names(mods));
+        self.field = None;
+        self.send(window, &vec![stroke; times as usize])
+    }
+
+    fn type_in(&mut self, window: &Window, text: &str) -> Result<&'static str, String> {
+        if let Some(strokes) = self.strokes(text) {
+            return self.send(window, &strokes);
+        }
+        // Characters this keyboard layout does not have.
+        let last = self.field.clone().filter(|(id, _)| *id == window.id).map(|(_, handle)| handle);
+        let access = self.access()?;
+        match access.focused_field(window).or(last) {
+            Some(field) if access.insert(&field, text) => Ok("ax-insert"),
+            _ => Err("not_editable: this keyboard layout cannot type that text".into()),
+        }
+    }
+
+    fn post(&mut self, events: &[InputEvent]) -> Result<&'static str, String> {
+        let places = self.places();
+        let posted = self.wayland.post(events, &places, &self.abort);
+        posted.map(|_| "virtual-input").map_err(|e| {
+            let known = e.starts_with(INTERRUPTED) || e.starts_with("input_failed");
+            if known { e } else { format!("input_failed: {e}") }
+        })
+    }
+
+    fn held(&self) -> Vec<String> {
+        self.wayland.held()
+    }
+
+    fn release_all(&mut self) -> Vec<String> {
+        self.wayland.release_all()
+    }
+
+    fn focus(&mut self, window: &Window) -> Result<(), String> {
+        self.hypr.focus(window.id)?;
+        let end = Instant::now() + Duration::from_millis(800);
+        while self.hypr.active() != Some(window.id) {
+            if Instant::now() > end {
+                return Err("input_failed: that window did not take the focus".into());
+            }
+            self.abort.sleep(Duration::from_millis(20))?;
+        }
+        Ok(())
+    }
+
+    fn open(&mut self, name: &str, focus: bool) -> Result<Opened, String> {
+        let target = self.apps.find(name).ok_or("open_not_found")?;
+        let before = self.windows();
+        let clients = self.hypr.clients(&self.monitors()).unwrap_or_default();
+        let window = match &target {
+            Target::App(app) => {
+                // Most recently seen first: `clients` is topmost first.
+                let running = clients.iter().filter(|(c, _)| app.owns(&c.class, &c.initial_class));
+                let running = running.max_by_key(|(_, visible)| *visible).and_then(|(c, _)| c.id());
+                match running {
+                    Some(id) => Some(id),
+                    None => {
+                        let command = format!("gtk-launch {}", shell_word(&app.id));
+                        self.hypr.launch(&command, focus).map_err(|e| format!("input_failed: {e}"))?;
+                        self.new_window(&before, |c| app.owns(&c.class, &c.initial_class))?
+                    }
+                }
+            }
+            Target::Folder(path) => {
+                let command = format!("xdg-open {}", shell_word(&path.to_string_lossy()));
+                self.hypr.launch(&command, focus).map_err(|e| format!("input_failed: {e}"))?;
+                self.new_window(&before, |_| true)?
+            }
+        };
+        let id = window.ok_or("open_not_found: it did not open a window")?;
+        // Give a window that just appeared the time to draw itself.
+        if before.iter().all(|w| w.id != id) {
+            self.abort.sleep(Duration::from_millis(350))?;
+        }
+        if focus && let Some(window) = self.windows().into_iter().find(|w| w.id == id) {
+            self.focus(&window)?;
+        }
+        Ok(Opened { window: Some(id) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_words_stay_one_word() {
+        assert_eq!(shell_word("a b"), "'a b'");
+        assert_eq!(shell_word("a'; rm x"), r"'a'\''; rm x'");
+    }
+}

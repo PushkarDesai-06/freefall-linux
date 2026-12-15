@@ -1,5 +1,6 @@
 [package]
 name = "freefall"
+description = "Freefall for Linux: ask for something and it works your apps"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,3 +9,17 @@ publish.workspace = true
 
 [dependencies]
 freefall-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+async-io = "=2.6.0"
+futures-util = { version = "=0.3.34", default-features = false, features = ["std", "async-await-macro"] }
+gtk = { version = "=0.18.2", features = ["v3_24"] }
+gtk-layer-shell = "=0.8.2"
+jpeg-encoder = "=0.6.1"
+libc = "=0.2.191"
+wayland-client = "=0.31.15"
+wayland-protocols-hyprland = { version = "=1.2.0", features = ["client"] }
+wayland-protocols-misc = { version = "=0.3.12", features = ["client"] }
+wayland-protocols-wlr = { version = "=0.3.12", features = ["client"] }
+xkbcommon = { version = "=0.9.0", default-features = false }
+zbus = "=5.19.0"

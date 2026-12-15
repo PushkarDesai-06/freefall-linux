@@ -1,0 +1,9 @@
+pub mod access;
+pub mod apps;
+pub mod desktop;
+pub mod hypr;
+pub mod keys;
+pub mod monitor;
+pub mod picture;
+pub mod process;
+pub mod wayland;
