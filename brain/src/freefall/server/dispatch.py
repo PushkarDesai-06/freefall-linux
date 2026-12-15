@@ -21,6 +21,8 @@ RECOVERABLE = {
     "stale_target": "the screen changed since the screenshot",
     "no_element_here": "nothing at that point can be pressed in Background mode; aim at a button, link or field, "
                        "or use the keyboard",
+    "no_elements_in_app": "this app does not share its buttons, so clicks cannot work in Background mode; use the "
+                          "keyboard, or tell the user to switch to Drive mode",
     "element_disabled": "that element is disabled",
     "needs_drive": "that gesture needs Drive mode; use the keyboard or an element instead",
     "open_not_found": "no app or folder by that name",

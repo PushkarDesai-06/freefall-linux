@@ -532,6 +532,14 @@ fn taking_over_stops_in_the_middle_of_a_step() {
 }
 
 #[test]
+fn an_app_without_any_buttons_is_named_as_such() {
+    let mut t = Test::started(Mode::Background, screen());
+    assert_eq!(t.line("click 900 700 left"), err("no_element_here"));
+    t.state.borrow_mut().elements.clear();
+    assert_eq!(t.line("click 250 120 left"), err("no_elements_in_app"));
+}
+
+#[test]
 fn stop_before_the_request_went_out_is_kept() {
     let mut t = Test::new(Mode::Background, screen());
     t.abort.trip(StopReason::Escape);

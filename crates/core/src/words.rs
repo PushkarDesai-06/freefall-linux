@@ -106,6 +106,7 @@ pub fn explain(error: &str) -> String {
     let plain = match code {
         "stale_target" => "the window changed first",
         "no_element_here" => "nothing there can be pressed",
+        "no_elements_in_app" => "this app hides its buttons; see `freefall doctor`",
         "element_disabled" => "it is greyed out",
         "needs_drive" => "only Drive mode can do that",
         "open_not_found" => "nothing by that name",

@@ -16,7 +16,7 @@ fn main() -> Result<(), String> {
     let find = |title: &str| {
         windows
             .iter()
-            .find(|w| w.title == title)
+            .find(|w| w.title.contains(title))
             .cloned()
             .ok_or(format!("no window {title}"))
     };

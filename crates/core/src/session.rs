@@ -1122,10 +1122,9 @@ impl<T: Transport, D: Desktop> Session<T, D> {
                 let mapping = self.mapping(c)?;
                 let (x, y) = mapping.to_desktop(*x, *y)?;
                 let window = self.target_window(&mapping, x, y)?;
-                let element = self
-                    .desktop
-                    .element_at(&window, x, y)?
-                    .ok_or("no_element_here")?;
+                let Some(element) = self.desktop.element_at(&window, x, y)? else {
+                    return Err(self.nothing_at(&window));
+                };
                 if element.secret || element.role == "field" {
                     return self.use_element(&window, &element, &ElementAction::Focus);
                 }
@@ -1170,6 +1169,20 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             Line::ReleaseAll | Line::Release { .. } | Line::ReleaseMouse { .. } => Ok(via("noop")),
             _ => Err("needs_drive".into()),
         }
+    }
+
+    /// Chrome and the apps built on it show no buttons until asked to.
+    fn nothing_at(&mut self, window: &Window) -> String {
+        let silent = self
+            .desktop
+            .elements(window)
+            .is_ok_and(|all| all.is_empty());
+        if silent {
+            "no_elements_in_app"
+        } else {
+            "no_element_here"
+        }
+        .into()
     }
 
     fn target_window(&mut self, mapping: &Mapping, x: f64, y: f64) -> Result<Window, String> {

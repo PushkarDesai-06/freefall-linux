@@ -375,6 +375,9 @@ impl Access {
             description
         };
         if name.is_empty() && !matches!(role, "field" | "group" | "window") {
+            name = self.own_text(node).await;
+        }
+        if name.is_empty() && !matches!(role, "field" | "group" | "window") {
             name = self.name_from_inside(node).await;
         }
         let clean = |s: String| {
@@ -417,9 +420,7 @@ impl Access {
         match role {
             _ if secret => None,
             "field" => {
-                let text: String = self
-                    .call_with(&seen.node, "Text", "GetText", &(0i32, VALUE_CHARS))
-                    .await?;
+                let text = self.text(&seen.node, VALUE_CHARS).await?;
                 (!text.is_empty()).then_some(text)
             }
             "slider" => {
@@ -447,6 +448,23 @@ impl Access {
             ),
             _ => None,
         }
+    }
+
+    /// The first characters. Firefox refuses to read past the end.
+    async fn text(&self, node: &Node, at_most: i32) -> Option<String> {
+        let count = async {
+            let proxy = self.proxy(node, "Text").await?;
+            proxy.get_property::<i32>("CharacterCount").await
+        };
+        let end = limited(CALL_LIMIT, count).await?.min(at_most);
+        self.call_with(node, "Text", "GetText", &(0i32, end)).await
+    }
+
+    /// Firefox keeps the words of headings and buttons in their text only.
+    async fn own_text(&self, node: &Node) -> String {
+        const PLACE_OF_A_CHILD: char = '\u{fffc}';
+        let text = self.text(node, 200).await.unwrap_or_default();
+        text.replace(PLACE_OF_A_CHILD, " ").trim().to_string()
     }
 
     async fn name_from_inside(&self, node: &Node) -> String {

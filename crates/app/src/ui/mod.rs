@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use freefall_core::protocol::Mode;
-use freefall_core::session::{Ink, Update};
+use freefall_core::session::Update;
 use freefall_core::words;
 use gtk::prelude::*;
 use gtk::{gdk, glib, pango};
@@ -381,12 +381,9 @@ impl Ui {
     }
 
     fn add_line(&self, text: &str, class: &str) {
-        let last = self
-            .log
-            .children()
-            .pop()
-            .and_then(|w| w.downcast::<gtk::Label>().ok());
-        if class != "you" && last.is_some_and(|l| l.text() == text) {
+        // The answer often comes twice: once said, once as the summary.
+        let said = |w: gtk::Widget| w.downcast::<gtk::Label>().is_ok_and(|l| l.text() == text);
+        if matches!(class, "said" | "problem") && self.log.children().into_iter().any(said) {
             return;
         }
         let line = label(text, class);
@@ -727,11 +724,6 @@ impl Ui {
                 }
             }
             Update::Ink(ink) => {
-                if let Ink::Point { label, .. } = &ink
-                    && !label.is_empty()
-                {
-                    self.add_line(label, "said");
-                }
                 self.overlay.ink(ink);
             }
             Update::Agent { x, y } => self.overlay.agent(x, y),

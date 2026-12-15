@@ -1,12 +1,15 @@
 //! `freefall doctor`: what works on this computer and what to do about the rest.
 
 use std::process::Command;
+use std::time::Duration;
 
 use freefall_core::abort::Abort;
+use freefall_core::desktop::Desktop;
 use serde_json::Value;
 
 use crate::brain;
 use crate::linux::access::Access;
+use crate::linux::desktop::Linux;
 use crate::linux::hypr::Hypr;
 use crate::linux::monitor::Monitor;
 use crate::linux::wayland::Wayland;
@@ -97,6 +100,40 @@ fn desktop() -> Vec<Check> {
     ]
 }
 
+/// Open apps that share no buttons at all, with what helps.
+fn silent_apps() -> Check {
+    let name = "Open apps";
+    let Ok(mut desktop) = Linux::connect(Abort::default()) else {
+        return Check {
+            name,
+            result: Err("cannot look at them".into()),
+            needed: false,
+        };
+    };
+    // Qt apps start sharing only now that somebody asks.
+    std::thread::sleep(Duration::from_millis(1500));
+    let mut silent: Vec<String> = Vec::new();
+    for window in desktop.windows() {
+        let shares = desktop.elements(&window).is_ok_and(|all| !all.is_empty());
+        if !shares && !silent.contains(&window.app) {
+            silent.push(window.app);
+        }
+    }
+    let advice = "hide their buttons, so Background mode can only use their keyboard shortcuts. \
+                  Firefox: start it again while Freefall runs. Chrome, VS Code and other Electron apps: \
+                  start them with --force-renderer-accessibility. Terminals are fine as they are.";
+    let result = if silent.is_empty() {
+        Ok("ok".into())
+    } else {
+        Err(format!("{} {advice}", silent.join(", ")))
+    };
+    Check {
+        name,
+        result,
+        needed: false,
+    }
+}
+
 fn accounts() -> Vec<Check> {
     let report = brain::program().and_then(|program| {
         let out = Command::new(program)
@@ -149,7 +186,11 @@ fn accounts() -> Vec<Check> {
 
 /// True when Freefall can work.
 pub fn run() -> bool {
-    let checks: Vec<Check> = desktop().into_iter().chain(accounts()).collect();
+    let checks: Vec<Check> = desktop()
+        .into_iter()
+        .chain([silent_apps()])
+        .chain(accounts())
+        .collect();
     for check in &checks {
         match &check.result {
             Ok(text) => println!("  ok    {}: {text}", check.name),

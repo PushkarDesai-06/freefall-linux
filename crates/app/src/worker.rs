@@ -134,6 +134,8 @@ pub fn start(emit: impl Fn(Event) + Send + 'static) -> (Handle, std::thread::Joi
 
 impl Worker {
     fn serve(mut self, inbox: Receiver<Request>, busy: &AtomicBool) {
+        // Firefox shows its buttons only if this was on when it started.
+        self.desktop().ok();
         loop {
             match inbox.recv_timeout(IDLE_STEP) {
                 Ok(Request::Warm { model }) => {
