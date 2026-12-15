@@ -23,7 +23,7 @@
   "x-default-mode": "dry-run",
   "x-capabilities": ["ax.elements"],
   "x-client-errors": {
-    "replan": ["stale_target", "no_element_here", "element_disabled", "needs_drive", "open_not_found", "off_target_app",
+    "replan": ["stale_target", "no_element_here", "no_elements_in_app", "element_disabled", "needs_drive", "open_not_found", "off_target_app",
                "off_target_window", "off_target_element", "blocked_shortcut", "own_window", "not_editable"],
     "stop": ["interrupted", "input_failed", "no_frame_mapping", "mode_unavailable", "bad_command"]
   },
