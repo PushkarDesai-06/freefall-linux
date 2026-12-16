@@ -6,7 +6,11 @@ subscription you already have.
 
 <p align="center">
   <img src="assets/chat.png" width="420" alt="The Freefall panel with a conversation about adding guests to a form">
-  <img src="assets/question.png" width="420" alt="Freefall asking before it sends a message to Bob">
+  <img src="assets/models.png" width="420" alt="The model list, with Claude Code and Codex models and a switch for fast mode">
+</p>
+<p align="center">
+  <img src="assets/bar.png" width="345" alt="The small bar shown while Freefall works, with the current step and a Stop button">
+  <img src="assets/question.png" width="420" alt="Freefall asking before it adds Ada Lovelace to the guest list">
 </p>
 
 It is an unofficial Linux version of [Freefall](https://github.com/walidboulanouar/freefall) for macOS, and shares
@@ -113,7 +117,17 @@ hl.on("hyprland.start", function() hl.exec_cmd("~/.local/bin/freefall --hidden")
 
 ## Use
 
-Start `freefall`, or press your key, and type into the panel.
+Start `freefall`, or press your key, and type into the panel. The three buttons under the text choose how it works, what
+it may see, and the model. While it works, only a small bar is left, with the current step. The arrow on it shows all
+steps so far.
+
+| Key | In the panel |
+| --- | --- |
+| Enter | Start |
+| Shift+Enter | New line |
+| Up, in the empty box | Bring back what you asked before |
+| Ctrl+N | New chat |
+| Esc | Close a list, or hide the panel |
 
 | Mode | What it does |
 | --- | --- |
@@ -122,7 +136,7 @@ Start `freefall`, or press your key, and type into the panel.
 | Guide | Answers, points and draws on the screen. You do the clicking. |
 | Dry run | Plans the steps and does nothing. |
 
-"Only (app)" limits what Freefall may see and use to the windows of one app.
+The second button starts at "Whole screen". Pick an app there, and Freefall may see and use only the windows of that app.
 
 **To stop it, press Esc twice** or press Stop. In Drive mode, moving the mouse or pressing any key
 stops it as well.
@@ -155,6 +169,10 @@ also when you asked for exactly that. The question says what will happen, and ea
 Three things watch for it: the model has to announce the step, buttons with names like "Send", "Submit" or "Delete" ask
 whatever the model says, and so does Enter when your request is about a message or a form.
 
+**Press Tab to allow**, or click Allow. The app you are in keeps the keyboard, and Tab does not reach it. While you are
+typing, Tab stays yours: the "Tab" on the button is pale until you have not pressed a key for a second and a half. If you
+gave Tab alone a shortcut in Hyprland, it is not offered.
+
 It may also ask about a step it cannot judge, such as a button without a name. "Ask only at the end" says yes to
 those until the task is over. Final steps still ask. Only `"confirm_risky": false` in `~/.config/freefall/app.json`
 turns all of this off.
@@ -164,7 +182,14 @@ nothing else catches it.
 
 ## Other models
 
-The panel offers Codex and Claude Code. The brain also speaks to these, named as `vendor:model`:
+The model menu in the panel lists Claude Code and every Codex model your account can use, grouped by provider. "Default"
+under Codex is the model in your own Codex settings. From a terminal, name a Codex model like this:
+`freefall ask "open my notes" --model codex:gpt-6.2-sol`.
+
+"Fast mode" next to Codex makes its models answer sooner and uses up your plan faster. It starts out as in your Codex
+settings, and changing it here does not change those. Claude Code has no such switch here.
+
+The brain also speaks to these, named as `vendor:model`:
 
 | Vendor | Needs |
 | --- | --- |
@@ -214,6 +239,8 @@ How it is built
     and places.
   - monitor.rs: Esc twice and the user taking over, from /dev/input. It relies on Freefall's own input never showing
     up there. Input made with uinput does show up, so it would have to be told apart.
+  - tab.rs: Tab as a yes, with a Hyprland shortcut that exists only while a question is open. Without it, questions are
+    answered with a click.
   - apps.rs, keys.rs, picture.rs, process.rs: mostly the same on every desktop.
 - crates/app/src/worker.rs, doctor.rs and main.rs create the Hyprland backend directly. crates/app/src/ui uses
   gtk-layer-shell for the panel and the overlay.
