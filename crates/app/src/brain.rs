@@ -83,6 +83,10 @@ impl Brain {
                 "--port",
                 "0",
                 "--exit-with-app",
+                // Other checkers would send pictures to a company the user
+                // never agreed to.
+                "--decider",
+                "local",
             ])
             .env("FREEFALL_BRAIN_TOKEN", &token)
             .stdin(Stdio::piped())

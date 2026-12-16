@@ -1,4 +1,6 @@
+use std::fs::File;
 use std::process::{Command, ExitCode};
+use std::time::{Duration, Instant};
 
 use freefall::ipc::{self, Call, Reply};
 use freefall::settings::Settings;
@@ -105,11 +107,17 @@ fn tell(call: Call) -> ExitCode {
         return fail("Freefall is not running. Start it with: freefall");
     };
     let wants_answer = matches!(call, Call::Ask { .. });
+    let mut last = String::new();
     for reply in replies {
         match reply {
-            Reply::Line { text } => println!("{text}"),
-            Reply::Done { ok, text } => {
+            Reply::Line { text } => {
                 println!("{text}");
+                last = text;
+            }
+            Reply::Done { ok, text } => {
+                if text != last {
+                    println!("{text}");
+                }
                 return if ok {
                     ExitCode::SUCCESS
                 } else {
@@ -125,11 +133,31 @@ fn tell(call: Call) -> ExitCode {
     }
 }
 
+/// The lock of the running app, or None when one runs and got the call.
+fn take_over(call: &Call) -> Result<Option<File>, String> {
+    // One that is just starting or closing has no socket for a moment.
+    let end = Instant::now() + Duration::from_secs(8);
+    loop {
+        if ipc::call(call).is_some_and(|replies| replies.count() == 0) {
+            return Ok(None);
+        }
+        if let Some(lock) = ipc::only_one()? {
+            return Ok(Some(lock));
+        }
+        if Instant::now() > end {
+            return Err("Freefall is running but does not answer".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Starts the app, unless it runs already.
 fn open(call: Call, show: bool) -> ExitCode {
-    if ipc::call(&call).is_some_and(|replies| replies.count() == 0) {
-        return ExitCode::SUCCESS;
-    }
+    let _only_one = match take_over(&call) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(e) => return fail(&e),
+    };
     // Layer windows exist on Wayland only.
     gtk::gdk::set_allowed_backends("wayland");
     if gtk::init().is_err() {
@@ -140,7 +168,7 @@ fn open(call: Call, show: bool) -> ExitCode {
     }
     let (handle, thread) = worker::start(|event| ui::on_ui(move |ui| ui.event(event)));
     let ui = ui::Ui::build(handle.clone(), Settings::load());
-    let (on_call, on_gone) = (handle.clone(), handle.clone());
+    let on_call = handle.clone();
     let listening = ipc::listen(
         move |call, answer| {
             if call == Call::Stop {
@@ -148,7 +176,7 @@ fn open(call: Call, show: bool) -> ExitCode {
             }
             ui::on_ui(move |ui| ui.call(call, answer));
         },
-        move || on_gone.stop(),
+        |caller| ui::on_ui(move |ui| ui.hung_up(caller)),
     );
     if let Err(e) = listening {
         return fail(&e);

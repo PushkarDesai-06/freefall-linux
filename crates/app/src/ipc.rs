@@ -1,11 +1,14 @@
 //! `freefall toggle`, `freefall ask ...` and the rest talk to the running app
 //! over a socket only this user can open: one JSON line in, JSON lines back.
 
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{File, TryLockError};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::Shutdown;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 use freefall_core::protocol::Mode;
 use serde::{Deserialize, Serialize};
@@ -47,63 +50,97 @@ pub fn call(call: &Call) -> Option<impl Iterator<Item = Reply> + use<>> {
     Some(lines.filter_map(|l| serde_json::from_str(&l).ok()))
 }
 
-pub type Answer = std::sync::mpsc::Sender<Reply>;
+/// Where the answer to one call goes. The caller waits until it is dropped.
+pub struct Answer {
+    pub caller: u64,
+    replies: Sender<Reply>,
+}
 
-/// `handle` runs on this listener's threads. Whatever it keeps of the sender
-/// decides how long the caller waits. `gone` runs when a caller hangs up
-/// before its answer was complete.
-pub fn listen(
-    handle: impl Fn(Call, Answer) + Send + Sync + 'static,
-    gone: impl Fn() + Send + Sync + 'static,
-) -> Result<(), String> {
+impl Answer {
+    pub fn send(&self, reply: Reply) {
+        self.replies.send(reply).ok();
+    }
+}
+
+fn folder() -> Result<PathBuf, String> {
     let path = socket_path()?;
-    let failed = |e: std::io::Error| format!("cannot listen on {}: {e}", path.display());
-    let dir = path.parent().expect("a folder");
+    let dir = path.parent().expect("a folder").to_path_buf();
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(dir)
-        .map_err(failed)?;
+        .create(&dir)
+        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+/// The right to be the running app, for as long as the file is open.
+/// None while another one has it.
+pub fn only_one() -> Result<Option<File>, String> {
+    let path = folder()?.join("app.lock");
+    let failed = |e: std::io::Error| format!("cannot lock {}: {e}", path.display());
+    let file = File::create(&path).map_err(failed)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(failed(e)),
+    }
+}
+
+/// `handle` runs on this listener's threads. `gone` runs with the caller's
+/// number once it hangs up, also after a complete answer. Call this only with
+/// the lock of `only_one`.
+pub fn listen(
+    handle: impl Fn(Call, Answer) + Send + Sync + 'static,
+    gone: impl Fn(u64) + Send + Sync + 'static,
+) -> Result<(), String> {
+    folder()?;
+    let path = socket_path()?;
+    let failed = |e: std::io::Error| format!("cannot listen on {}: {e}", path.display());
     std::fs::remove_file(&path).ok();
     let listener = UnixListener::bind(&path).map_err(failed)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(failed)?;
     let shared = std::sync::Arc::new((handle, gone));
+    let callers = AtomicU64::new(1);
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let shared = shared.clone();
+            let caller = callers.fetch_add(1, Ordering::Relaxed);
             std::thread::spawn(move || {
-                let mut line = String::new();
-                let Ok(reading) = stream.try_clone() else {
+                let Ok(writing) = stream.try_clone() else {
                     return;
                 };
-                if BufReader::new(reading).read_line(&mut line).is_err() {
+                let mut reading = BufReader::new(stream);
+                let mut line = String::new();
+                if reading.read_line(&mut line).is_err() {
                     return;
                 }
                 let Ok(call) = serde_json::from_str(&line) else {
                     return;
                 };
-                let (tx, rx) = channel();
-                (shared.0)(call, tx);
-                if !relay(stream, rx) {
-                    (shared.1)();
-                }
+                let (replies, rx) = channel();
+                std::thread::spawn(move || relay(writing, rx));
+                (shared.0)(call, Answer { caller, replies });
+                let mut rest = [0; 64];
+                while matches!(reading.read(&mut rest), Ok(n) if n > 0) {}
+                (shared.1)(caller);
             });
         }
     });
     Ok(())
 }
 
-fn relay(mut stream: UnixStream, replies: Receiver<Reply>) -> bool {
+fn relay(mut stream: UnixStream, replies: Receiver<Reply>) {
     for reply in replies {
         let Ok(mut line) = serde_json::to_string(&reply) else {
             continue;
         };
         line.push('\n');
         if stream.write_all(line.as_bytes()).is_err() {
-            return false;
+            break;
         }
     }
-    true
+    // The other half is still being read, so closing takes a shutdown.
+    stream.shutdown(Shutdown::Both).ok();
 }
 
 #[cfg(test)]

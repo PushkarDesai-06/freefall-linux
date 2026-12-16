@@ -244,3 +244,10 @@ def test_missing_verifier_preserves_dry_run_and_explicit_opt_out():
         brain.decider = None
         result = asyncio.run(brain.run("check the label"))
         assert result.status == "done" and result.verified_p is None
+
+
+def test_the_running_task_ends_only_with_done():
+    brain, provider, _, _ = make(["task done 1\n", 'done "ok"\n'])
+    result = asyncio.run(brain.run("a job"))
+    assert result.status == "done" and result.turns == 2
+    assert 'this task ends with: done "summary"' in provider.calls[1]["messages"][1].content

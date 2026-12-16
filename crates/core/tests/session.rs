@@ -367,16 +367,88 @@ fn clicking_send_asks_first() {
 
     t.emit(
         "confirm.request",
-        json!({"confirm_id": "k", "cmd_id": "c3", "summary": "click", "countdown_s": 60}),
+        json!({"confirm_id": "k", "cmd_id": "c3", "summary": "click 250 120 left", "countdown_s": 60}),
     );
     t.pump();
-    assert!(matches!(t.seen.last(), Some(Update::Ask { question, .. }) if question == "click"));
     t.session.answer("k", true).unwrap();
     assert_eq!(
         t.line("click 250 120 left"),
         Ok("ax-press".into()),
         "the brain already asked"
     );
+}
+
+#[test]
+fn a_yes_counts_only_for_the_button_it_was_given_for() {
+    let mut t = Test::started(Mode::Background, screen());
+    t.send_line("click 250 120 left", None);
+    assert_eq!(t.result(), None);
+    let send = t
+        .state
+        .borrow()
+        .elements
+        .iter()
+        .position(|e| e.name == "Send");
+    t.state.borrow_mut().elements[send.unwrap()].name = "Delete".into();
+    t.session.answer("local-c1", true).unwrap();
+    assert_eq!(t.result(), None, "asks again");
+    assert!(
+        matches!(t.seen.last(), Some(Update::Ask { question, .. }) if question == "press “Delete”")
+    );
+    assert!(t.log().is_empty());
+    t.session.answer("local-c1", true).unwrap();
+    assert_eq!(t.result(), Some(Ok("ax-press".into())));
+
+    let ask = json!({"confirm_id": "k", "cmd_id": "c2", "summary": "click 250 120 left", "countdown_s": 60});
+    t.emit("confirm.request", ask);
+    t.pump();
+    t.session.answer("k", true).unwrap();
+    t.state.borrow_mut().elements[send.unwrap()].name = "Discard".into();
+    t.send_line("click 250 120 left", None);
+    assert_eq!(t.result(), None, "the brain asked about another button");
+}
+
+#[test]
+fn every_way_of_pressing_a_risky_button_asks() {
+    let mut t = Test::new(Mode::Background, notes_only());
+    t.state.borrow_mut().elements[0].name = "Discard".into();
+    t.session.ask("do it").unwrap();
+    t.session.step(MS).unwrap();
+    let sent = t.sent();
+    let (_, table) = sent.iter().find(|(k, _)| k == "ax.elements").unwrap();
+    let id = table["table"].as_str().unwrap().to_string();
+    t.send_line("press #1", Some((&id, 1)));
+    assert_eq!(t.result(), None);
+
+    let mut t = Test::started(Mode::Drive, screen());
+    t.state.borrow_mut().elements[0].rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 20.0,
+        h: 20.0,
+    };
+    t.state.borrow_mut().elements[0].name = "Discard".into();
+    t.send_line("hold mouse left", None);
+    assert_eq!(t.result(), None, "the pointer is on it");
+}
+
+#[test]
+fn keys_stop_when_another_app_takes_the_keyboard() {
+    let mut t = Test::started(Mode::Drive, screen());
+    assert_eq!(t.line("hold ctrl"), Ok("virtual-input".into()));
+    t.state.borrow_mut().focus_moves_to = Some(WindowId(2));
+    t.log();
+    assert_eq!(t.line("type \"secret\""), err("off_target_window"));
+    assert!(t.log().is_empty());
+    assert!(t.state.borrow().held.is_empty());
+}
+
+#[test]
+fn release_all_lets_go() {
+    let mut t = Test::started(Mode::Drive, screen());
+    assert_eq!(t.line("hold ctrl"), Ok("virtual-input".into()));
+    assert_eq!(t.line("release all"), Ok("virtual-input".into()));
+    assert!(t.state.borrow().held.is_empty());
 }
 
 #[test]
@@ -618,6 +690,8 @@ fn the_end_of_a_task_reaches_the_user() {
         "task.updated",
         json!({"task_id": 1, "state": "done", "title": "do it", "notes": ["saved it"]}),
     );
+    t.pump();
+    assert!(t.session.running(), "the brain is still busy with it");
     t.emit("computer.label.updated", json!({"label": "Listening"}));
     t.pump();
     let ends: Vec<_> = t

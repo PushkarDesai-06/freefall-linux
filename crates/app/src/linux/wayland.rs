@@ -352,14 +352,19 @@ impl Wayland {
     }
 
     /// Post events. `monitors`: names and places, to aim the pointer.
+    /// `may_type` is asked before every key.
     pub fn post(
         &mut self,
         events: &[InputEvent],
         monitors: &[(String, Rect)],
         abort: &Abort,
+        may_type: &dyn Fn() -> Result<(), String>,
     ) -> Result<(), String> {
         for event in events {
             abort.check()?;
+            if matches!(event, InputEvent::KeyDown(_)) {
+                may_type()?;
+            }
             match event {
                 InputEvent::MoveTo { x, y } => self.move_to(*x, *y, monitors)?,
                 InputEvent::ButtonDown(b) => self.button(*b, true)?,
@@ -367,7 +372,7 @@ impl Wayland {
                 InputEvent::Scroll { dx, dy } => self.scroll(*dx, *dy, abort)?,
                 InputEvent::KeyDown(key) => self.key(key, true)?,
                 InputEvent::KeyUp(key) => self.key(key, false)?,
-                InputEvent::Text(text) => self.text(text, abort)?,
+                InputEvent::Text(text) => self.text(text, abort, may_type)?,
                 InputEvent::Pause { ms } => {
                     self.pump()?;
                     abort.sleep(Duration::from_millis(*ms))?;
@@ -532,7 +537,12 @@ impl Wayland {
         Ok(())
     }
 
-    fn text(&mut self, text: &str, abort: &Abort) -> Result<(), String> {
+    fn text(
+        &mut self,
+        text: &str,
+        abort: &Abort,
+        may_type: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
         let mut extra: Vec<char> = Vec::new();
         for c in text.chars().filter(|c| keys::us_key(*c).is_none()) {
             if c.is_control() {
@@ -545,13 +555,14 @@ impl Wayland {
         if extra.len() > SPARE_KEYS.len() {
             let half = text.chars().count() / 2;
             let split = text.char_indices().nth(half).map_or(0, |(i, _)| i);
-            self.text(&text[..split], abort)?;
-            return self.text(&text[split..], abort);
+            self.text(&text[..split], abort, may_type)?;
+            return self.text(&text[split..], abort, may_type);
         }
         self.load_keymap(extra.clone())?;
         let held = self.mask();
         for c in text.chars() {
             abort.check()?;
+            may_type()?;
             let (code, shift) = match extra.iter().position(|e| *e == c) {
                 Some(i) => (SPARE_KEYS[i] - 8, false),
                 None => keys::us_key(c).ok_or("input_failed: no key for a character")?,

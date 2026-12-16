@@ -97,6 +97,10 @@ pub trait Desktop {
     /// `input_backend` in session.create.
     fn name(&self) -> &'static str;
     fn displays(&mut self) -> Vec<DisplayInfo>;
+    /// Forget whatever belonged to the last task.
+    fn new_task(&mut self) {}
+    /// A question is open, so the mouse is the user's until it is answered.
+    fn user_turn(&mut self, _on: bool) {}
     /// Topmost first.
     fn windows(&mut self) -> Vec<Window>;
     fn active(&mut self) -> Option<WindowId>;
@@ -133,8 +137,13 @@ pub trait Desktop {
     ) -> Result<&'static str, String>;
     fn type_in(&mut self, window: &Window, text: &str) -> Result<&'static str, String>;
 
-    /// Real pointer and keyboard input (Drive mode).
-    fn post(&mut self, events: &[InputEvent]) -> Result<&'static str, String>;
+    /// Real pointer and keyboard input (Drive mode). With `typing_in`, every
+    /// key is checked to still go to that app. Nothing stays held on an error.
+    fn post(
+        &mut self,
+        events: &[InputEvent],
+        typing_in: Option<Process>,
+    ) -> Result<&'static str, String>;
     /// Keys and buttons held down by `post`.
     fn held(&self) -> Vec<String>;
     fn release_all(&mut self) -> Vec<String>;

@@ -17,7 +17,7 @@ use gtk_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use crate::ipc::{Answer, Call, Reply};
 use crate::linux::desktop::PANEL_NAMESPACE;
 use crate::settings::{self, MODELS, MODES, Settings};
-use crate::worker::{Event, Handle, Request, Task};
+use crate::worker::{Event, Handle, OnlyApp, OpenApp, Request, Task};
 use overlay::Overlay;
 
 const WIDTH: i32 = 460;
@@ -26,7 +26,6 @@ const LOG_LINES: usize = 200;
 /// For the panel to leave the screen and the focus to go back to the app.
 const HAND_OVER: Duration = Duration::from_millis(160);
 const INK_STAYS: Duration = Duration::from_secs(20);
-const WHOLE_SCREEN: &str = "whole-screen";
 
 thread_local! {
     static UI: RefCell<Option<Rc<Ui>>> = const { RefCell::new(None) };
@@ -65,7 +64,7 @@ struct Wanted {
     text: String,
     mode: Mode,
     model: String,
-    only_app: Option<String>,
+    only_app: Option<OnlyApp>,
     caller: Option<Answer>,
 }
 
@@ -78,6 +77,11 @@ pub struct Ui {
     may_drive: Cell<bool>,
     caller: RefCell<Option<Answer>>,
     question: RefCell<Option<String>>,
+    /// A task that waits for the user to agree: who asked for it, if it came
+    /// from a terminal.
+    waiting: Cell<Option<Option<u64>>>,
+    /// The apps in the picker, in its order after "Whole screen".
+    open_apps: RefCell<Vec<OpenApp>>,
     overlay: Overlay,
     window: gtk::Window,
     card: gtk::Box,
@@ -156,6 +160,8 @@ impl Ui {
             settings: RefCell::new(settings),
             caller: RefCell::default(),
             question: RefCell::default(),
+            waiting: Cell::default(),
+            open_apps: RefCell::default(),
             overlay: Overlay::new(),
             window,
             card: gtk::Box::new(gtk::Orientation::Vertical, 10),
@@ -285,31 +291,34 @@ impl Ui {
         self.model.set_active_id(Some(&settings.model));
         self.filling.set(false);
         drop(settings);
-        self.fill_apps(&[]);
+        self.fill_apps(Vec::new());
         self.show_hint();
     }
 
-    fn fill_apps(&self, open: &[String]) {
-        let chosen = self.only_app();
-        self.app.remove_all();
-        self.app.append(Some(WHOLE_SCREEN), "Whole screen");
-        for name in open
-            .iter()
-            .chain(chosen.iter().filter(|c| !open.contains(c)))
-        {
-            self.app
-                .append(Some(&format!("app:{name}")), &format!("Only {name}"));
+    fn fill_apps(&self, mut open: Vec<OpenApp>) {
+        // A pick stays when its app is gone. Falling back to the whole screen
+        // would show the agent more than the user chose.
+        let picked = self.picked_app();
+        let mut place = None;
+        if let Some(picked) = picked {
+            place = open.iter().position(|app| app.process == picked.process);
+            if place.is_none() {
+                place = Some(open.len());
+                open.push(picked);
+            }
         }
-        self.app.set_active_id(Some(
-            &chosen.map_or(WHOLE_SCREEN.into(), |name| format!("app:{name}")),
-        ));
+        self.app.remove_all();
+        self.app.append_text("Whole screen");
+        for app in &open {
+            self.app.append_text(&format!("Only {}", app.name));
+        }
+        *self.open_apps.borrow_mut() = open;
+        self.app.set_active(Some(place.map_or(0, |i| i as u32 + 1)));
     }
 
-    fn only_app(&self) -> Option<String> {
-        self.app
-            .active_id()?
-            .strip_prefix("app:")
-            .map(str::to_string)
+    fn picked_app(&self) -> Option<OpenApp> {
+        let place = self.app.active()?.checked_sub(1)?;
+        self.open_apps.borrow().get(place as usize).cloned()
     }
 
     fn chosen_mode(&self) -> Mode {
@@ -358,7 +367,7 @@ impl Ui {
     /// Starts the brain early, so the first task need not wait for it.
     pub fn warm(&self) {
         let settings = self.settings.borrow();
-        if settings.must_agree().is_none() {
+        if settings.must_agree(&settings.model).is_none() {
             self.worker.send(Request::Warm {
                 model: settings.model.clone(),
             });
@@ -414,6 +423,7 @@ impl Ui {
     pub fn hide(self: &Rc<Self>) {
         // While it works, the bar with Stop stays.
         if !self.worker.busy() {
+            self.forget_waiting();
             self.window.hide();
             self.overlay.clear();
         }
@@ -464,6 +474,24 @@ impl Ui {
         self.worker.stop();
         if self.worker.busy() {
             self.set_status("Stopping");
+        } else {
+            self.forget_waiting();
+        }
+    }
+
+    /// Drops a task the user has not agreed to yet. Its caller gets to know.
+    fn forget_waiting(&self) {
+        if self.waiting.take().is_some() {
+            self.close_notice();
+            self.set_look(Look::Ready);
+        }
+    }
+
+    /// The terminal that asked is gone, and with it what it asked for.
+    pub fn hung_up(&self, caller: u64) {
+        let running = self.caller.borrow().as_ref().map(|c| c.caller);
+        if self.waiting.get() == Some(Some(caller)) || running == Some(caller) {
+            self.stop();
         }
     }
 
@@ -477,7 +505,7 @@ impl Ui {
             text,
             mode: settings.mode,
             model: settings.model.clone(),
-            only_app: self.only_app(),
+            only_app: self.picked_app().map(OnlyApp::Picked),
             caller: None,
         };
         drop(settings);
@@ -486,11 +514,11 @@ impl Ui {
 
     /// Asks what must be asked first, then starts.
     fn submit(self: &Rc<Self>, wanted: Wanted) {
-        let company = settings::company(&wanted.model)
-            .filter(|c| !self.settings.borrow().agreed.iter().any(|a| a == c));
+        let caller = wanted.caller.as_ref().map(|c| c.caller);
+        let company = self.settings.borrow().must_agree(&wanted.model);
         if let Some(company) = company {
             let seen = match &wanted.only_app {
-                Some(app) => format!("pictures and text of {app}"),
+                Some(app) => format!("pictures and text of {}", app.name()),
                 None => "pictures of your screen and the text of the app you are using".into(),
             };
             let question = format!(
@@ -500,12 +528,12 @@ impl Ui {
                 "Agree",
                 true,
                 Box::new(move |ui: &Rc<Ui>| {
-                    ui.settings.borrow_mut().agreed.push(company.into());
+                    ui.settings.borrow_mut().agreed.push(company);
                     ui.save();
                     ui.submit(wanted);
                 }),
             );
-            return self.ask_first(&question, vec![agree]);
+            return self.ask_first(caller, &question, vec![agree]);
         }
         if wanted.mode == Mode::Drive && !self.may_drive.get() {
             let question = "Drive mode moves your real mouse and types on your keyboard. \
@@ -528,12 +556,12 @@ impl Ui {
                 ("Always allow", false, Box::new(allow(true))),
                 ("Allow", true, Box::new(allow(false))),
             ];
-            return self.ask_first(question, choices);
+            return self.ask_first(caller, question, choices);
         }
         self.start(wanted);
     }
 
-    fn ask_first(self: &Rc<Self>, question: &str, mut choices: Vec<Choice>) {
+    fn ask_first(self: &Rc<Self>, caller: Option<u64>, question: &str, mut choices: Vec<Choice>) {
         self.set_collapsed(false);
         self.window.show();
         choices.insert(
@@ -546,6 +574,7 @@ impl Ui {
         );
         self.set_look(Look::Asking);
         self.show_notice(question, choices);
+        self.waiting.set(Some(caller));
     }
 
     /// A question with buttons. Pressing any of them closes it.
@@ -576,6 +605,7 @@ impl Ui {
     }
 
     fn close_notice(&self) {
+        self.waiting.set(None);
         for part in self.notice.children() {
             self.notice.remove(&part);
         }
@@ -596,12 +626,10 @@ impl Ui {
         self.overlay.clear();
         if !self.worker.run_after(task, HAND_OVER) {
             if let Some(caller) = wanted.caller {
-                caller
-                    .send(Reply::Done {
-                        ok: false,
-                        text: "Freefall is already working on something".into(),
-                    })
-                    .ok();
+                caller.send(Reply::Done {
+                    ok: false,
+                    text: "Freefall is already working on something".into(),
+                });
             }
             return;
         }
@@ -620,7 +648,7 @@ impl Ui {
 
     fn tell_caller(&self, text: String) {
         if let Some(caller) = &*self.caller.borrow() {
-            caller.send(Reply::Line { text }).ok();
+            caller.send(Reply::Line { text });
         }
     }
 
@@ -641,7 +669,7 @@ impl Ui {
             } => {
                 if self.worker.busy() {
                     let text = "Freefall is already working on something".into();
-                    answer.send(Reply::Done { ok: false, text }).ok();
+                    answer.send(Reply::Done { ok: false, text });
                     return;
                 }
                 let settings = self.settings.borrow();
@@ -649,7 +677,7 @@ impl Ui {
                     text,
                     mode: mode.unwrap_or(settings.mode),
                     model: model.unwrap_or_else(|| settings.model.clone()),
-                    only_app: app,
+                    only_app: app.map(OnlyApp::Named),
                     caller: Some(answer),
                 };
                 drop(settings);
@@ -661,8 +689,9 @@ impl Ui {
     pub fn event(self: &Rc<Self>, event: Event) {
         match event {
             Event::Update(update) => self.update(update),
-            Event::Apps(names) => self.fill_apps(&names),
+            Event::Apps(open) => self.fill_apps(open),
             Event::Idle => {
+                self.worker.done();
                 self.close_notice();
                 *self.caller.borrow_mut() = None;
                 self.overlay.clear_after(INK_STAYS);
@@ -739,7 +768,7 @@ impl Ui {
                 self.set_status(if ok { "Done" } else { "Not done" });
                 self.add_line(&summary, if ok { "said" } else { "problem" });
                 if let Some(caller) = self.caller.take() {
-                    caller.send(Reply::Done { ok, text: summary }).ok();
+                    caller.send(Reply::Done { ok, text: summary });
                 }
             }
         }

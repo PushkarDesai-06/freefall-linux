@@ -6,9 +6,11 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use freefall_core::desktop::{Rect, WindowId};
+use freefall_core::desktop::{Process, Rect, WindowId};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+
+use super::process;
 
 #[derive(Clone)]
 pub struct Hypr {
@@ -251,15 +253,17 @@ impl Hypr {
             .collect())
     }
 
+    fn active_client(&self) -> Option<Client> {
+        self.json("activewindow").ok()
+    }
+
     pub fn active(&self) -> Option<WindowId> {
-        #[derive(Deserialize)]
-        struct Active {
-            address: String,
-        }
-        let active: Active = self.json("activewindow").ok()?;
-        u64::from_str_radix(active.address.strip_prefix("0x")?, 16)
-            .ok()
-            .map(WindowId)
+        self.active_client()?.id()
+    }
+
+    /// The program that gets the keys right now.
+    pub fn active_process(&self) -> Option<Process> {
+        process::of(u32::try_from(self.active_client()?.pid).ok()?)
     }
 
     pub fn binds(&self) -> Vec<Bind> {

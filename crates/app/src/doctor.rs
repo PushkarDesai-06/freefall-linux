@@ -57,7 +57,7 @@ fn desktop() -> Vec<Check> {
         "NO_AT_BRIDGE=1 is set: GTK 3 apps started with it hide their buttons from Freefall",
     );
     let input = yes(
-        Monitor::watch(Abort::default(), false).works(),
+        Monitor::watch(Abort::default()).works(),
         "ok",
         "add yourself to the \"input\" group and log in again: sudo usermod -aG input $USER",
     );
@@ -84,7 +84,7 @@ fn desktop() -> Vec<Check> {
         },
         Check {
             name: "Reading buttons and fields",
-            result: Access::connect().map(|_| "ok".into()),
+            result: Access::connect(Abort::default()).map(|_| "ok".into()),
             needed: false,
         },
         Check {

@@ -162,6 +162,10 @@ impl Apps {
         self.app(asked).cloned().map(Target::App)
     }
 
+    pub fn by_id(&self, id: &str) -> Option<App> {
+        self.all.iter().find(|a| a.id == id).cloned()
+    }
+
     fn app(&self, asked: &str) -> Option<&App> {
         let want = plain(asked.strip_suffix(".desktop").unwrap_or(asked));
         if want.is_empty() {

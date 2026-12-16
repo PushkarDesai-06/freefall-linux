@@ -62,15 +62,18 @@ pub fn model_name(spec: &str) -> &str {
 }
 
 /// Who receives pictures of the screen. None: they stay on this computer.
-pub fn company(spec: &str) -> Option<&'static str> {
-    match spec.split(':').next().unwrap_or_default() {
-        "fake" => None,
-        "claude-code" | "anthropic" => Some("Anthropic"),
-        "codex" | "openai" => Some("OpenAI"),
-        "gemini" => Some("Google"),
-        "openrouter" => Some("OpenRouter"),
-        _ => Some("the model server you set up"),
-    }
+pub fn company(spec: &str) -> Option<String> {
+    let vendor = spec.split(':').next().unwrap_or_default();
+    let vendor = vendor.trim().to_lowercase();
+    let name = match vendor.as_str() {
+        "fake" => return None,
+        "claude-code" | "anthropic" | "claude" => "Anthropic",
+        "codex" | "chatgpt" | "openai" | "openai-responses" => "OpenAI",
+        "gemini" | "google" => "Google",
+        "openrouter" => "OpenRouter",
+        _ => return Some(format!("the {vendor} server you set up")),
+    };
+    Some(name.into())
 }
 
 fn folder(variable: &str, fallback: &str) -> PathBuf {
@@ -113,8 +116,8 @@ impl Settings {
     }
 
     /// The company still to be agreed to before anything is sent.
-    pub fn must_agree(&self) -> Option<&'static str> {
-        company(&self.model).filter(|c| !self.agreed.iter().any(|a| a == c))
+    pub fn must_agree(&self, model: &str) -> Option<String> {
+        company(model).filter(|c| !self.agreed.contains(c))
     }
 }
 
@@ -124,17 +127,17 @@ mod tests {
 
     #[test]
     fn each_company_is_agreed_to_once() {
-        let mut s = Settings {
-            model: "codex:".into(),
-            ..Default::default()
-        };
-        assert_eq!(s.must_agree(), Some("OpenAI"));
+        let mut s = Settings::default();
+        let asks = |s: &Settings, model: &str| s.must_agree(model);
+        assert_eq!(asks(&s, "codex:").as_deref(), Some("OpenAI"));
         s.agreed.push("OpenAI".into());
-        assert_eq!(s.must_agree(), None);
-        s.model = "claude-code:opus".into();
-        assert_eq!(s.must_agree(), Some("Anthropic"));
-        s.model = "fake:demo".into();
-        assert_eq!(s.must_agree(), None);
+        assert_eq!(asks(&s, "chatgpt:"), None);
+        assert_eq!(asks(&s, "claude-code:opus").as_deref(), Some("Anthropic"));
+        assert_eq!(asks(&s, "Claude:x").as_deref(), Some("Anthropic"));
+        assert_eq!(asks(&s, "fake:demo"), None);
+        s.agreed.extend(asks(&s, "ollama:x"));
+        assert_eq!(asks(&s, "ollama:y"), None);
+        assert!(asks(&s, "vllm:x").is_some());
     }
 
     #[test]

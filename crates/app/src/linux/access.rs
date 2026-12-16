@@ -1,16 +1,20 @@
 //! Reading and pressing an app's buttons and fields through AT-SPI, the
 //! accessibility bus that GTK, Qt, Firefox and Chromium speak.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
 use std::time::{Duration, Instant};
 
 use async_io::Timer;
+use freefall_core::abort::Abort;
 use freefall_core::desktop::{Element, Handle, Rect, Window};
 use futures_util::future::{join_all, select};
 use futures_util::{FutureExt, join, pin_mut};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue};
 use zbus::{Connection, Proxy};
+
+use super::process;
 
 const CALL_LIMIT: Duration = Duration::from_millis(900);
 const WALK_LIMIT: Duration = Duration::from_millis(900);
@@ -96,6 +100,9 @@ struct Seen {
 pub struct Access {
     bus: Connection,
     apps: HashMap<u32, String>,
+    /// Does this bus name belong to that process? Names are never used twice.
+    kin: RefCell<HashMap<(String, u32), bool>>,
+    abort: Abort,
 }
 
 /// Runs on this thread; every call is given up on after `CALL_LIMIT`.
@@ -118,7 +125,7 @@ async fn limited<T>(limit: Duration, work: impl Future<Output = zbus::Result<T>>
 }
 
 impl Access {
-    pub fn connect() -> Result<Access, String> {
+    pub fn connect(abort: Abort) -> Result<Access, String> {
         wait(async {
             let session = Connection::session()
                 .await
@@ -140,8 +147,34 @@ impl Access {
             Ok(Access {
                 bus,
                 apps: HashMap::new(),
+                kin: RefCell::default(),
+                abort,
             })
         })
+    }
+
+    /// Does the bus still answer?
+    pub fn alive(&self) -> bool {
+        wait(async {
+            let ask = async {
+                let bus = zbus::fdo::DBusProxy::new(&self.bus).await?;
+                Ok(bus.get_id().await?)
+            };
+            limited(CALL_LIMIT, ask).await.is_some()
+        })
+    }
+
+    /// Apps can hang parts of other programs into their tree. Only what runs
+    /// under the app itself, like a browser's page process, is the app's.
+    async fn within(&self, node: &Node, pid: u32) -> bool {
+        let key = (node.bus.clone(), pid);
+        if let Some(known) = self.kin.borrow().get(&key) {
+            return *known;
+        }
+        let owner = self.pid_of(&node.bus).await;
+        let within = owner.is_some_and(|owner| process::belongs_to(owner, pid));
+        self.kin.borrow_mut().insert(key, within);
+        within
     }
 
     async fn proxy(&self, node: &Node, interface: &'static str) -> zbus::Result<Proxy<'static>> {
@@ -319,7 +352,7 @@ impl Access {
 
     /// Breadth first over everything showing, limited in time and size.
     /// `inside`: skip branches that cannot hold this point.
-    async fn walk(&self, top: Node, inside: Option<(f64, f64)>) -> Vec<Seen> {
+    async fn walk(&self, top: Node, pid: u32, inside: Option<(f64, f64)>) -> Vec<Seen> {
         let end = Instant::now() + WALK_LIMIT;
         let mut seen: Vec<Seen> = Vec::new();
         let mut level = vec![(top, None)];
@@ -346,7 +379,11 @@ impl Access {
                     }
                     let index = seen.len();
                     seen.push(one);
-                    next.extend(children.into_iter().map(|c| (c, Some(index))));
+                    for child in children {
+                        if self.within(&child, pid).await {
+                            next.push((child, Some(index)));
+                        }
+                    }
                 }
             }
             level = next;
@@ -492,7 +529,7 @@ impl Access {
                 .frame(window)
                 .await
                 .ok_or("this app does not share its controls")?;
-            let seen = self.walk(frame, None).await;
+            let seen = self.walk(frame, window.process.pid, None).await;
             let listed: Vec<&Seen> = seen
                 .iter()
                 .filter(|s| !matches!(role(s.role_number), "group" | "window") && s.rect.w > 0.0)
@@ -517,7 +554,7 @@ impl Access {
                 return Ok(None);
             };
             let (x, y) = (x - dx, y - dy);
-            let seen = self.walk(frame, Some((x, y))).await;
+            let seen = self.walk(frame, window.process.pid, Some((x, y))).await;
             let here = (0..seen.len()).filter(|i| seen[*i].rect.contains(x, y));
             let Some(deepest) = here.max_by_key(|i| (seen[*i].depth, *i)) else {
                 return Ok(None);
@@ -550,7 +587,7 @@ impl Access {
             let Some((_, dx, dy)) = self.frame(window).await else {
                 return Ok(None);
             };
-            if self.app(window.process.pid).await.as_ref() != Some(&node.bus) {
+            if !self.within(&node, window.process.pid).await {
                 return Ok(None);
             }
             match self.look(node, 0, None).await {
@@ -593,6 +630,9 @@ impl Access {
                     .call::<_, _, bool>("DoAction", &(which as i32))
                     .await
             };
+            if self.abort.check().is_err() {
+                return false;
+            }
             match in_time(CALL_LIMIT, act).await {
                 Some(answer) => answer.unwrap_or(false),
                 // An app that opens a dialog may answer only once it closes.
@@ -627,6 +667,9 @@ impl Access {
             };
             let caret = limited(CALL_LIMIT, caret).await.unwrap_or(0).max(0);
             let length = text.chars().count() as i32;
+            if self.abort.check().is_err() {
+                return false;
+            }
             let inserted: Option<bool> = self
                 .call_with(&node, "EditableText", "InsertText", &(caret, text, length))
                 .await;
@@ -643,7 +686,7 @@ impl Access {
     pub fn focused_field(&mut self, window: &Window) -> Option<Handle> {
         wait(async {
             let (frame, _, _) = self.frame(window).await?;
-            let seen = self.walk(frame, None).await;
+            let seen = self.walk(frame, window.process.pid, None).await;
             let typed = |s: &&Seen| s.states.has(States::FOCUSED) && s.states.has(States::EDITABLE);
             seen.iter().rev().find(typed).map(|s| s.node.handle())
         })
@@ -711,6 +754,12 @@ impl Awake {
             Some(session)
         });
         Awake { session: set }
+    }
+
+    /// The flag is gone when the accessibility service restarted.
+    pub fn again(&mut self) {
+        let mut fresh = Awake::wake();
+        self.session = fresh.session.take().or(self.session.take());
     }
 
     async fn properties(session: &Connection) -> Option<Proxy<'static>> {

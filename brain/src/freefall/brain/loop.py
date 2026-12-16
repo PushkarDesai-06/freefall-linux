@@ -143,6 +143,7 @@ class Brain:
         self.extra_images: list[Frame] = []
         self.interrupted = asyncio.Event()
         self._done_summary: str | None = None
+        self.task_id: int | None = None
         self._last_dispatch_t: float | None = None
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
@@ -305,6 +306,9 @@ class Brain:
         elif op == "activate":
             ok = self.tasks.activate(cmd.args["id"])
             self.feedback.append(f"task #{cmd.args['id']} {'activated' if ok else 'not found'}")
+        elif op == "done" and cmd.args["id"] == self.task_id:
+            # The app would take it for the end of a job that is still running.
+            self.feedback.append('this task ends with: done "summary"')
         elif op == "done":
             ok = self.tasks.done(cmd.args["id"])
             self.feedback.append(f"task #{cmd.args['id']} {'done' if ok else 'not found'}")
@@ -641,8 +645,8 @@ class Brain:
     async def _run(self, task: str) -> RunResult:
         self.task = task
         start = self.clock.now()
-        if self.tasks.active() is None:
-            self.tasks.add(task, activate=True)
+        current = self.tasks.active() or self.tasks.add(task, activate=True)
+        self.task_id = current.id
         first = await self.ring.wait_first(timeout=5.0)
         if first is None:
             return RunResult("error", error="no screen frame arrived from the app")

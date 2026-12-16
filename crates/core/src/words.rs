@@ -2,7 +2,7 @@
 
 use crate::lines::{self, Button, Line, Shape};
 
-fn short(text: &str) -> String {
+pub fn short(text: &str) -> String {
     let one_line = text.replace('\n', " ⏎ ");
     if one_line.chars().count() <= 60 {
         one_line

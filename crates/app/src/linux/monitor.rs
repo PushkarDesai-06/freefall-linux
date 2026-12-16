@@ -11,8 +11,8 @@ use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use freefall_core::abort::{Abort, StopReason};
@@ -20,12 +20,44 @@ use freefall_core::takeover::{Decision, UserEvent, Watcher};
 
 pub struct Monitor {
     quit: Arc<AtomicBool>,
-    driving: Arc<AtomicBool>,
+    hands: Hands,
     keyboards: usize,
 }
 
 /// The hand that pressed Enter or "Allow" may still be moving the mouse.
 const HAND_OFF: Duration = Duration::from_millis(700);
+
+/// Whose mouse and keyboard it is. The watcher and the desktop share this, so
+/// the agent never acts while the watcher would overlook the user.
+#[derive(Clone, Default)]
+pub struct Hands(Arc<Mutex<Option<Instant>>>);
+
+impl Hands {
+    /// The agent drives once the user's hand had time to leave.
+    pub fn agent(&self) {
+        *self.settled() = Some(Instant::now() + HAND_OFF);
+    }
+
+    pub fn user(&self) {
+        *self.settled() = None;
+    }
+
+    fn settled(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How long until the agent may act. None: not at all for now.
+    pub fn wait(&self) -> Option<Duration> {
+        self.settled()
+            .map(|at| at.saturating_duration_since(Instant::now()))
+    }
+
+    /// Does this event count as taking over?
+    fn watched(&self, event: UserEvent) -> bool {
+        let drifting = matches!(event, UserEvent::Move | UserEvent::Scroll);
+        self.wait().is_some_and(|w| w.is_zero() || !drifting)
+    }
+}
 
 const EVENT_BYTES: usize = std::mem::size_of::<libc::input_event>();
 const EV_KEY: u16 = 1;
@@ -103,28 +135,28 @@ fn rescan(devices: &mut Vec<Device>) {
 }
 
 impl Monitor {
-    /// `driving`: any input from the user stops the task, not just Esc twice.
-    pub fn watch(abort: Abort, driving: bool) -> Monitor {
+    /// Esc twice trips `abort` from here on. Other input does only while the
+    /// agent drives, see `hands`.
+    pub fn watch(abort: Abort) -> Monitor {
         let mut devices = Vec::new();
         rescan(&mut devices);
-        let keyboards = devices.iter().filter(|d| d.keyboard).count();
+        let keyboards = count_keyboards(&devices);
         let quit = Arc::new(AtomicBool::new(false));
-        let driving = Arc::new(AtomicBool::new(driving));
-        let (stop, drives) = (quit.clone(), driving.clone());
+        let hands = Hands::default();
+        let (stop, drives) = (quit.clone(), hands.clone());
         std::thread::Builder::new()
             .name("input-monitor".into())
             .spawn(move || run(devices, abort, drives, stop))
             .expect("start a thread");
         Monitor {
             quit,
-            driving,
+            hands,
             keyboards,
         }
     }
 
-    /// Off while a question waits: the user needs the mouse to answer it.
-    pub fn set_driving(&self, on: bool) {
-        self.driving.store(on, Ordering::SeqCst);
+    pub fn hands(&self) -> Hands {
+        self.hands.clone()
     }
 
     /// Can Esc twice be seen? Without it the agent may not act.
@@ -139,11 +171,15 @@ impl Drop for Monitor {
     }
 }
 
-fn run(mut devices: Vec<Device>, abort: Abort, drives: Arc<AtomicBool>, quit: Arc<AtomicBool>) {
+fn count_keyboards(devices: &[Device]) -> usize {
+    devices.iter().filter(|d| d.keyboard).count()
+}
+
+fn run(mut devices: Vec<Device>, abort: Abort, hands: Hands, quit: Arc<AtomicBool>) {
     let started = Instant::now();
-    let mut driving_since = None;
     let mut scanned = Instant::now();
     let mut watcher = Watcher::default();
+    let mut could_stop = count_keyboards(&devices) > 0;
     while !quit.load(Ordering::SeqCst) {
         if scanned.elapsed() > Duration::from_secs(2) {
             rescan(&mut devices);
@@ -162,17 +198,22 @@ fn run(mut devices: Vec<Device>, abort: Abort, drives: Arc<AtomicBool>, quit: Ar
             !ready.next().unwrap_or(false) || read_events(&mut d.file, &mut events)
         });
         let t = started.elapsed().as_secs_f64();
-        driving_since = drives
-            .load(Ordering::SeqCst)
-            .then(|| driving_since.unwrap_or_else(Instant::now));
-        let driving = driving_since.is_some_and(|since| since.elapsed() > HAND_OFF);
         for event in events {
-            match watcher.observe(event, t, driving) {
+            match watcher.observe(event, t, hands.watched(event)) {
                 Decision::StopEverything => abort.trip(StopReason::Escape),
                 Decision::TakeOver => abort.trip(StopReason::UserInput),
                 Decision::Ignore => {}
             }
         }
+        if count_keyboards(&devices) == 0 {
+            rescan(&mut devices);
+        }
+        let can_stop = count_keyboards(&devices) > 0;
+        if could_stop && !can_stop {
+            // The last keyboard was unplugged, and Esc with it.
+            abort.trip(StopReason::Escape);
+        }
+        could_stop = can_stop;
     }
 }
 
@@ -199,6 +240,20 @@ fn read_events(file: &mut File, out: &mut Vec<UserEvent>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hand_leaving_the_mouse_is_no_takeover() {
+        let hands = Hands::default();
+        assert!(hands.wait().is_none() && !hands.watched(UserEvent::Key));
+        hands.agent();
+        assert!(!hands.watched(UserEvent::Move) && !hands.watched(UserEvent::Scroll));
+        assert!(hands.watched(UserEvent::Key) && hands.watched(UserEvent::Button));
+        std::thread::sleep(HAND_OFF);
+        assert_eq!(hands.wait(), Some(Duration::ZERO));
+        assert!(hands.watched(UserEvent::Move));
+        hands.user();
+        assert!(!hands.watched(UserEvent::Button));
+    }
 
     #[test]
     fn sorts_events_into_kinds() {

@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use freefall::linux::desktop::Linux;
+use freefall::linux::monitor::Hands;
 use freefall_core::abort::Abort;
 use freefall_core::desktop::*;
 use freefall_core::lines::parse;
@@ -87,6 +88,7 @@ fn main() -> Result<(), String> {
         }
         ["open" | "launch", name] => println!("{:?}", d.open(name, args[0] == "open")),
         ["drive", lines @ ..] => {
+            d.drive(Some(Hands::default()));
             let display = d.displays()[0].clone();
             let region = Rect {
                 x: display.origin[0],
@@ -102,7 +104,7 @@ fn main() -> Result<(), String> {
             for line in lines {
                 println!(
                     "{line}: {:?} held {:?}",
-                    d.post(&plan(&parse(line)?, &map)?),
+                    d.post(&plan(&parse(line)?, &map)?, None),
                     d.held()
                 );
             }

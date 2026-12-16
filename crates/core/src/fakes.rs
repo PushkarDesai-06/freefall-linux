@@ -26,6 +26,8 @@ pub struct State {
     pub held: Vec<String>,
     /// Stop from inside the next `post`, as Esc twice in a drag does.
     pub interrupt_next_post: Option<StopReason>,
+    /// Another window takes the keyboard during the next `post`.
+    pub focus_moves_to: Option<WindowId>,
     pub captures: Vec<String>,
     /// Changes the JPEG bytes, as a changed screen does.
     pub screen: u8,
@@ -180,7 +182,11 @@ impl Desktop for FakeDesktop {
         self.log(format!("type {text:?} in {}", window.app));
         Ok("window-keys")
     }
-    fn post(&mut self, events: &[InputEvent]) -> Result<&'static str, String> {
+    fn post(
+        &mut self,
+        events: &[InputEvent],
+        typing_in: Option<Process>,
+    ) -> Result<&'static str, String> {
         for event in events {
             let interrupt = self.state.borrow_mut().interrupt_next_post.take();
             if let Some(reason) = interrupt {
@@ -188,6 +194,14 @@ impl Desktop for FakeDesktop {
             }
             self.abort.check()?;
             let mut s = self.state.borrow_mut();
+            if let Some(next) = s.focus_moves_to.take() {
+                s.active = Some(next);
+            }
+            let has_keyboard = s.windows.iter().find(|w| Some(w.id) == s.active);
+            if typing_in.is_some() && has_keyboard.map(|w| w.process) != typing_in {
+                s.held.clear();
+                return Err("off_target_window: another app took the keyboard".into());
+            }
             match event {
                 InputEvent::KeyDown(key) => s.held.push(key.clone()),
                 InputEvent::KeyUp(key) => s.held.retain(|k| k != key),

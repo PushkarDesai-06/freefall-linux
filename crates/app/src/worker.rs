@@ -7,11 +7,12 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
 use freefall_core::abort::{Abort, INTERRUPTED, StopReason};
-use freefall_core::desktop::Desktop;
+use freefall_core::desktop::{Desktop, Process, Window};
 use freefall_core::privacy::Scope;
 use freefall_core::protocol::Mode;
 use freefall_core::session::{Config, Session, Update};
 use freefall_core::transport::WsTransport;
+use freefall_core::words;
 
 use crate::brain::Brain;
 use crate::linux::desktop::Linux;
@@ -22,13 +23,36 @@ const WORKING_STEP: Duration = Duration::from_millis(20);
 const IDLE_STEP: Duration = Duration::from_millis(500);
 const OPEN_LIMIT: Duration = Duration::from_secs(20);
 
+/// One running app, as offered in the panel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenApp {
+    pub process: Process,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum OnlyApp {
+    Picked(OpenApp),
+    /// Typed by the user: an app's name or a window's title.
+    Named(String),
+}
+
+impl OnlyApp {
+    pub fn name(&self) -> &str {
+        match self {
+            OnlyApp::Picked(app) => &app.name,
+            OnlyApp::Named(name) => name,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Task {
     pub text: String,
     pub model: String,
     pub mode: Mode,
     /// The only app the agent may see and use.
-    pub only_app: Option<String>,
+    pub only_app: Option<OnlyApp>,
     pub confirm_risky: bool,
     /// The user agreed to Drive mode using the mouse and keyboard.
     pub drive_consent: bool,
@@ -43,6 +67,7 @@ pub enum Request {
     Run {
         task: Task,
         wait: Duration,
+        monitor: Monitor,
     },
     Answer {
         id: String,
@@ -54,8 +79,8 @@ pub enum Request {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Update(Update),
-    Apps(Vec<String>),
-    /// The task is over and the next one can start.
+    Apps(Vec<OpenApp>),
+    /// The task is over. Answer with `Handle::done`.
     Idle,
 }
 
@@ -82,8 +107,19 @@ impl Handle {
             return false;
         }
         self.abort.clear();
-        self.send(Request::Run { task, wait });
+        // Before anything else, so that Esc works from the first moment on.
+        let monitor = Monitor::watch(self.abort.clone());
+        self.send(Request::Run {
+            task,
+            wait,
+            monitor,
+        });
         true
+    }
+
+    /// The window showed how the task ended, and the next one may start.
+    pub fn done(&self) {
+        self.busy.store(false, Ordering::SeqCst);
     }
 
     /// Stops input at once, also in the middle of a step.
@@ -101,7 +137,6 @@ struct Worker {
     desktop: Option<Linux>,
     brain: Option<Brain>,
     session: Option<Live>,
-    monitor: Option<Monitor>,
     /// Something broke, so the next task starts with fresh connections.
     trouble: bool,
 }
@@ -113,7 +148,7 @@ pub fn start(emit: impl Fn(Event) + Send + 'static) -> (Handle, std::thread::Joi
         abort: Abort::default(),
         busy: Arc::default(),
     };
-    let (abort, busy) = (handle.abort.clone(), handle.busy.clone());
+    let abort = handle.abort.clone();
     let thread = std::thread::Builder::new()
         .name("worker".into())
         .spawn(move || {
@@ -124,16 +159,15 @@ pub fn start(emit: impl Fn(Event) + Send + 'static) -> (Handle, std::thread::Joi
                 desktop: None,
                 brain: None,
                 session: None,
-                monitor: None,
                 trouble: false,
             }
-            .serve(inbox, &busy)
+            .serve(inbox)
         });
     (handle, thread.expect("start a thread"))
 }
 
 impl Worker {
-    fn serve(mut self, inbox: Receiver<Request>, busy: &AtomicBool) {
+    fn serve(mut self, inbox: Receiver<Request>) {
         // Firefox shows its buttons only if this was on when it started.
         self.desktop().ok();
         loop {
@@ -146,15 +180,21 @@ impl Worker {
                     let apps = self.open_apps();
                     (self.emit)(Event::Apps(apps));
                 }
-                Ok(Request::Run { task, wait }) => {
-                    std::thread::sleep(wait);
-                    let quit = self.run(&task, &inbox);
-                    self.monitor = None;
+                Ok(Request::Run {
+                    task,
+                    wait,
+                    monitor,
+                }) => {
+                    self.abort.sleep(wait).ok();
+                    let quit = self.run(&task, &monitor, &inbox);
+                    drop(monitor);
+                    if let Ok(desktop) = self.desktop() {
+                        desktop.drive(None);
+                    }
                     if std::mem::take(&mut self.trouble) {
                         self.session = None;
                         self.desktop = None;
                     }
-                    busy.store(false, Ordering::SeqCst);
                     (self.emit)(Event::Idle);
                     if quit {
                         return;
@@ -191,22 +231,13 @@ impl Worker {
             .unwrap_or_default();
         for update in updates {
             self.trouble |= matches!(update, Update::Error(_));
-            if let Some(monitor) = &self.monitor {
-                match &update {
-                    Update::Ask { .. } => monitor.set_driving(false),
-                    Update::AskOver { .. } => {
-                        monitor.set_driving(self.session.as_ref().is_some_and(driving))
-                    }
-                    _ => {}
-                }
-            }
             (self.emit)(Event::Update(update));
         }
     }
 
     /// Runs one task to its end. True when the app is quitting.
-    fn run(&mut self, task: &Task, inbox: &Receiver<Request>) -> bool {
-        if let Err(e) = self.begin(task) {
+    fn run(&mut self, task: &Task, monitor: &Monitor, inbox: &Receiver<Request>) -> bool {
+        if let Err(e) = self.begin(task, monitor) {
             self.forward();
             self.fail(e);
             return false;
@@ -265,21 +296,19 @@ impl Worker {
         (self.emit)(Event::Update(Update::Finished { ok: false, summary }));
     }
 
-    fn begin(&mut self, task: &Task) -> Result<(), String> {
+    fn begin(&mut self, task: &Task, monitor: &Monitor) -> Result<(), String> {
         (self.emit)(Event::Update(Update::Status("Getting ready".into())));
-        self.desktop()?;
-        if matches!(task.mode, Mode::Background | Mode::Drive) {
-            let monitor = Monitor::watch(self.abort.clone(), task.mode == Mode::Drive);
-            if !monitor.works() {
-                return Err("Freefall cannot see the Esc key, which is how you stop it. Add yourself to the \
-                            \"input\" group and log in again: sudo usermod -aG input $USER"
-                    .into());
-            }
-            self.monitor = Some(monitor);
+        self.abort.check()?;
+        if matches!(task.mode, Mode::Background | Mode::Drive) && !monitor.works() {
+            return Err(
+                "Freefall cannot see the Esc key, which is how you stop it. Add yourself to the \
+                        \"input\" group and log in again: sudo usermod -aG input $USER"
+                    .into(),
+            );
         }
         self.use_brain(&task.model)?;
         let display = self.display()?;
-        let scope = self.scope(task.only_app.as_deref(), display)?;
+        let scope = self.scope(task.only_app.as_ref(), display)?;
         let cfg = Config {
             client: format!("freefall-linux/{}", env!("CARGO_PKG_VERSION")),
             mode: task.mode,
@@ -300,6 +329,8 @@ impl Worker {
             )?);
         }
         let session = self.session.as_mut().ok_or("no session")?;
+        let drives = task.mode == Mode::Drive;
+        session.desktop.drive(drives.then(|| monitor.hands()));
         session.look_at(display);
         session.ask(&task.text)
     }
@@ -344,40 +375,86 @@ impl Worker {
             .ok_or_else(|| "there is no display".into())
     }
 
-    fn scope(&mut self, only_app: Option<&str>, display: u32) -> Result<Scope, String> {
-        let Some(name) = only_app else {
-            return Ok(Scope::Screen { display });
+    fn scope(&mut self, only_app: Option<&OnlyApp>, display: u32) -> Result<Scope, String> {
+        let app = match only_app {
+            None => return Ok(Scope::Screen { display }),
+            Some(OnlyApp::Picked(app)) => {
+                if !self.desktop()?.running(app.process) {
+                    return Err(format!("{} was closed. Pick it again.", app.name));
+                }
+                app.clone()
+            }
+            Some(OnlyApp::Named(name)) => the_one(&self.desktop()?.windows(), name)?,
         };
-        let desktop = self.desktop()?;
-        let active = desktop.active();
-        let windows = desktop.windows();
-        let mut of_app = windows.iter().filter(|w| w.app.eq_ignore_ascii_case(name));
-        let window = of_app
-            .clone()
-            .find(|w| Some(w.id) == active)
-            .or_else(|| of_app.next());
-        let window = window.ok_or_else(|| format!("{name} is not open"))?;
         Ok(Scope::App {
-            process: window.process,
-            name: window.app.clone(),
+            process: app.process,
+            name: app.name,
         })
     }
 
-    fn open_apps(&mut self) -> Vec<String> {
+    fn open_apps(&mut self) -> Vec<OpenApp> {
         let windows = self.desktop().map(|d| d.windows()).unwrap_or_default();
-        let mut names: Vec<String> = windows
-            .into_iter()
-            .map(|w| w.app)
-            .filter(|a| !a.is_empty())
-            .collect();
-        names.sort_by_key(|n| n.to_lowercase());
-        names.dedup();
-        names
+        tell_apart(&windows)
     }
 }
 
-fn driving(session: &Live) -> bool {
-    session.cfg.mode == Mode::Drive
+/// The one app that `name`, or a window title, stands for.
+fn the_one(windows: &[Window], name: &str) -> Result<OpenApp, String> {
+    let find = |of: fn(&Window) -> &str| {
+        let mut found: Vec<&Window> = Vec::new();
+        for window in windows {
+            let known = found.iter().any(|w| w.process == window.process);
+            if !known && of(window).eq_ignore_ascii_case(name) {
+                found.push(window);
+            }
+        }
+        found
+    };
+    let mut found = find(|w| &w.app);
+    if found.is_empty() {
+        found = find(|w| &w.title);
+    }
+    match found[..] {
+        [] => Err(format!("{name} is not open")),
+        [window] => Ok(OpenApp {
+            process: window.process,
+            name: window.app.clone(),
+        }),
+        _ => {
+            let titles: Vec<String> = found.iter().map(|w| format!("“{}”", w.title)).collect();
+            Err(format!(
+                "{name} is open more than once. Name one by its window title: {}",
+                titles.join(", ")
+            ))
+        }
+    }
+}
+
+/// Every app with a window. Several with one name also get a window title.
+fn tell_apart(windows: &[Window]) -> Vec<OpenApp> {
+    let mut first: Vec<&Window> = Vec::new();
+    for window in windows.iter().filter(|w| !w.app.is_empty()) {
+        if first.iter().all(|w| w.process != window.process) {
+            first.push(window);
+        }
+    }
+    let label = |window: &Window| {
+        let same = first.iter().filter(|w| w.app == window.app).count();
+        if same > 1 {
+            format!("{} ({})", window.app, words::short(&window.title))
+        } else {
+            window.app.clone()
+        }
+    };
+    let mut apps: Vec<OpenApp> = first
+        .iter()
+        .map(|window| OpenApp {
+            process: window.process,
+            name: label(window),
+        })
+        .collect();
+    apps.sort_by_key(|app| app.name.to_lowercase());
+    apps
 }
 
 /// Can a session opened for `have` run a task that wants `want`?
@@ -391,4 +468,39 @@ fn fits(have: &Config, want: &Config) -> bool {
         && have.mode == want.mode
         && have.drive_consent == want.drive_consent
         && have.confirmations == want.confirmations
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use freefall_core::desktop::{Rect, WindowId};
+
+    fn window(id: u64, pid: u32, app: &str, title: &str) -> Window {
+        Window {
+            id: WindowId(id),
+            process: Process { pid, started: 1 },
+            app: app.into(),
+            title: title.into(),
+            rect: Rect::default(),
+            display: 0,
+            visible: true,
+            workspace: 1,
+        }
+    }
+
+    #[test]
+    fn apps_of_one_name_are_told_apart() {
+        let windows = [
+            window(1, 10, "Foot", "notes"),
+            window(2, 11, "Foot", "server"),
+            window(3, 12, "Mail", "Inbox"),
+            window(4, 12, "Mail", "Draft"),
+        ];
+        let names: Vec<String> = tell_apart(&windows).into_iter().map(|a| a.name).collect();
+        assert_eq!(names, ["Foot (notes)", "Foot (server)", "Mail"]);
+        assert_eq!(the_one(&windows, "mail").unwrap().process.pid, 12);
+        assert_eq!(the_one(&windows, "server").unwrap().process.pid, 11);
+        assert!(the_one(&windows, "foot").unwrap_err().contains("“server”"));
+        assert!(the_one(&windows, "Maps").unwrap_err().contains("not open"));
+    }
 }

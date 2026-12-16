@@ -7,13 +7,14 @@ cd "$(dirname "$0")"
 
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
 bin="$HOME/.local/bin"
-brain="$data/freefall/brain"
+brain="$data/freefall/brain"      # a link to one of the folders in brains/
+brains="$data/freefall/brains"
 entry="$data/applications/freefall.desktop"
 icon="$data/icons/hicolor/scalable/apps/freefall.svg"
 
 if [[ "${1:-}" == "--remove" ]]; then
   [[ -x "$bin/freefall" ]] && "$bin/freefall" quit >/dev/null 2>&1 || true
-  rm -rf "$brain"
+  rm -rf "$brain" "$brains"
   rm -f "$bin/freefall" "$entry" "$icon"
   echo "Removed. Your settings are still in ${XDG_CONFIG_HOME:-$HOME/.config}/freefall."
   exit 0
@@ -33,9 +34,20 @@ cargo build --release --locked -p freefall
 
 echo "Installing the brain"
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || { echo "Freefall needs Python 3.11 or newer" >&2; exit 1; }
+mkdir -p "$brains"
+new="$(mktemp -d "$brains/XXXXXXXX")"
+trap 'rm -rf "$new"' EXIT
+python3 -m venv "$new"
+"$new/bin/python" -m pip install --quiet --disable-pip-version-check ./brain
+"$new/bin/freefall-brain" --version >/dev/null
+
+# Nothing of the installed version was touched up to here.
 [[ -x "$bin/freefall" ]] && "$bin/freefall" quit >/dev/null 2>&1 || true
-python3 -m venv --clear "$brain"
-"$brain/bin/python" -m pip install --quiet --disable-pip-version-check ./brain
+ln -sfn "$new" "$new.link"
+[[ -d "$brain" && ! -L "$brain" ]] && rm -rf "$brain"
+mv -T "$new.link" "$brain"
+trap - EXIT
+find "$brains" -mindepth 1 -maxdepth 1 ! -path "$new" -exec rm -rf {} +
 
 install -Dm755 target/release/freefall "$bin/freefall"
 install -Dm644 assets/freefall.svg "$icon"
