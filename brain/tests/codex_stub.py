@@ -10,7 +10,7 @@ Environment:
   CODEX_STUB_LOG    JSONL file: argv and every message received
   CODEX_STUB_LINES  JSON list of turns, each a list of command lines (the last repeats)
   CODEX_STUB_MODE   lines (default) | text | shell | hang | signed-out | api-key | no-shell-feature |
-                    mcp-list-fails | mcp-list-garbage | mcp-still-on | mcp-status-unsupported
+                    mcp-list-fails | mcp-list-garbage | mcp-still-on | mcp-status-unsupported | no-own-model
 """
 import json
 import os
@@ -112,6 +112,11 @@ def locked_down(p):
             and (p.get("config") or {}).get("web_search") == "disabled")
 
 
+def model(name, shown, **other):
+    return {"id": name, "model": name, "displayName": shown, "hidden": False, "isDefault": False,
+            "inputModalities": ["text", "image"], **other}
+
+
 def serve():
     threads, turn_no, next_req = 0, 0, 1000
     while True:
@@ -141,6 +146,14 @@ def serve():
                 out({"id": rid, "result": {"data": data[:1], "nextCursor": "p2"}})
             else:
                 out({"id": rid, "result": {"data": data[1:] if params.get("cursor") else data, "nextCursor": None}})
+        elif method == "model/list":
+            first = params.get("cursor") is None  # two pages here as well
+            data = [model("big", "Big", description="The big one.", serviceTiers=[{"id": "priority", "name": "Fast"}]), model("retired", "Retired", hidden=True)] if first else [
+                model("small", "Small", isDefault=True), model("blind", "Blind", inputModalities=["text"])]
+            out({"id": rid, "result": {"data": data, "nextCursor": "p2" if first else None}})
+        elif method == "config/read":
+            own = None if MODE == "no-own-model" else "big"
+            out({"id": rid, "result": {"config": {"model": own, "service_tier": "fast" if own else None, "notify": ["private"]}, "origins": {}}})
         elif method == "thread/start":
             if not locked_down(params):
                 out({"id": rid, "error": {"code": -32600, "message": "stub: thread is not locked down"}})

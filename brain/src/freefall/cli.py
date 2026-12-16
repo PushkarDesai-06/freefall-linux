@@ -114,6 +114,27 @@ def cmd_doctor(args, cfg: Config) -> int:
     return 0 if ok else 1
 
 
+async def codex_models(cfg: Config) -> dict[str, Any]:
+    from .providers import close_all, get_provider
+
+    try:
+        return await get_provider("codex:", cfg).models()
+    finally:
+        await close_all()
+
+
+def cmd_models(args, cfg: Config) -> int:
+    """The Codex models this account can use, for the app's model menu."""
+    from .providers import ProviderError
+
+    try:
+        print(json.dumps(asyncio.run(codex_models(cfg))))
+    except ProviderError as exc:
+        print(redact(str(exc))[:300], file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_recipient(args, cfg: Config) -> int:
     """Where pictures go with this provider, for the app to ask the user."""
     vendor = split_spec(cfg.provider)[0]
@@ -139,10 +160,12 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--json", action="store_true")
     d.add_argument("--try", dest="try_model", metavar="SPEC", help="also run one real turn on a drawn picture")
     sub.add_parser("recipient", parents=[common], help="print where --provider sends pictures")
+    sub.add_parser("models", parents=[common], help="list the Codex models of this account")
     args = p.parse_args(argv)
     try:
         cfg = load_config(args.config, {"provider": args.provider, "decider": args.decider})
-        return {"serve": cmd_serve, "doctor": cmd_doctor, "recipient": cmd_recipient}[args.cmd](args, cfg)
+        run = {"serve": cmd_serve, "doctor": cmd_doctor, "recipient": cmd_recipient, "models": cmd_models}[args.cmd]
+        return run(args, cfg)
     except (ConfigError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 2

@@ -19,7 +19,7 @@ from PIL import Image
 from websockets.asyncio.client import unix_connect
 from websockets.asyncio.server import unix_serve
 
-from freefall.cli import account
+from freefall.cli import account, main
 from freefall.config import Config
 from freefall.providers import _cli, codex as provider_module, get_provider
 from freefall.providers.base import Message, ProviderError
@@ -470,6 +470,31 @@ def test_signed_out_codex_fails_with_the_sign_in_hint(codex, monkeypatch):
     codex.mode("signed-out")
     with pytest.raises(ProviderError, match="not signed in.*codex login"):
         collect(provider_for(codex))
+
+
+def test_models_are_those_of_the_account_that_can_see(codex, monkeypatch, capsys):
+    monkeypatch.setenv("FREEFALL_CODEX_BIN", codex.exe)
+    monkeypatch.setenv("FREEFALL_DATA_DIR", str(codex.home / "data"))
+    assert main(["models"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "default": "big", "fast": True, "models": [
+            {"id": "big", "name": "Big", "about": "The big one.", "fast": True},
+            {"id": "small", "name": "Small", "about": "", "fast": False}]}
+    assert not any(e["in"].get("method") == "thread/start" for e in codex.entries() if "in" in e)
+    codex.mode("no-own-model")
+    assert main(["models"]) == 0
+    answer = json.loads(capsys.readouterr().out)
+    assert (answer["default"], answer["fast"]) == ("small", False)
+    codex.mode("signed-out")
+    assert main(["models"]) == 1
+    assert "codex login" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("setting, tier", [("", None), ("on", "priority"), ("off", "default")])
+def test_fast_mode_is_sent_only_when_chosen(codex, setting, tier):
+    collect(get_provider("codex:", Config(codex_bin=codex.exe, data_dir=str(codex.home / "data"), codex_fast=setting)))
+    start = next(e["in"] for e in codex.entries() if e.get("in", {}).get("method") == "thread/start")
+    assert start["params"].get("serviceTier") == tier
 
 
 def test_shell_attempt_from_stub_fails_closed(codex, monkeypatch):

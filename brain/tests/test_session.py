@@ -361,7 +361,7 @@ def test_an_announced_step_is_put_to_the_user_in_its_words(monkeypatch):
             q = await until(ws, "confirm.request")
             assert q["purpose"] == "say “hi” to Bob" and q["summary"] == "press return"
             await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=False)
-            assert "did not allow it to say “hi” to Bob" in (await until(ws, "error"))["message"]
+            assert "did not allow this: say “hi” to Bob" in (await until(ws, "error"))["message"]
             await until(ws, "task.updated", state="stopped")
             assert len(p.calls) == 1, "a no ends the task"
 

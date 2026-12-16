@@ -45,6 +45,7 @@ from . import _cli
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 TOOL_NAME = "freefall_commands"
+FAST_TIER = "priority"
 MAX_LINES_PER_CALL = 24
 MAX_LINE_CHARS = 2000
 
@@ -488,7 +489,7 @@ class CodexProvider:
     coordinate_space = "pixels"
 
     def __init__(self, model: str = "", *, codex_bin: str | None = None, workdir: str | None = None,
-                 effort: str = "low", argv: list[str] | None = None,
+                 effort: str = "low", fast: bool | None = None, argv: list[str] | None = None,
                  transport_factory: Callable[[list[str], str | None], Transport] | None = None,
                  turn_timeout_s: float = 90.0):
         self.model = "" if model in ("", "default") else model
@@ -496,6 +497,7 @@ class CodexProvider:
         self.codex_bin = codex_bin
         self.workdir = workdir
         self.effort = effort
+        self.fast = fast
         self._argv = argv
         self._factory = transport_factory
         self.turn_timeout_s = turn_timeout_s
@@ -517,6 +519,29 @@ class CodexProvider:
             raise ProviderError(f"the Codex CLI is not signed in. {SIGN_IN_HINT}")
         return client
 
+    async def models(self) -> dict[str, Any]:
+        """What this account may use and can see pictures with, best first, and
+        which of them and which speed a thread gets when Freefall names none."""
+        client = await self._client()
+        listed: list[dict] = []
+        cursor = None
+        while True:
+            page = await client.request("model/list", {"cursor": cursor} if cursor else {}, timeout=30) or {}
+            listed += page.get("data") or []
+            cursor = page.get("nextCursor")
+            if not cursor:
+                break
+        config = (await client.request("config/read", {"includeLayers": False}, timeout=30) or {}).get("config") or {}
+        own = config.get("model") or next((m["model"] for m in listed if m.get("isDefault")), None)
+        return {
+            "default": own,
+            "fast": config.get("service_tier") in ("fast", FAST_TIER),
+            "models": [{"id": m["model"], "name": m.get("displayName") or m["model"], "about": m.get("description") or "",
+                        "fast": any(t.get("id") == FAST_TIER for t in m.get("serviceTiers") or [])}
+                       for m in listed
+                       if not m.get("hidden") and "image" in (m.get("inputModalities") or ["image"])],
+        }
+
     def _thread_params(self, instructions: str) -> dict:
         p: dict[str, Any] = {
             "baseInstructions": instructions,
@@ -531,6 +556,8 @@ class CodexProvider:
             p["cwd"] = self.workdir
         if self.model:
             p["model"] = self.model
+        if self.fast is not None:
+            p["serviceTier"] = FAST_TIER if self.fast else "default"
         return p
 
     async def stream(
@@ -648,4 +675,5 @@ def create(model: str, config: Any) -> CodexProvider:
         codex_bin=find_codex(config),
         workdir=str(Path(config.data_dir).expanduser() / "codex-workdir"),
         effort=config.codex_effort,
+        fast={"on": True, "off": False}.get(config.codex_fast),
     )

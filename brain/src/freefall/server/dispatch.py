@@ -215,7 +215,7 @@ class SessionBrain(Brain):
         code = (error or "").split(":")[0].strip()
         if denied or code not in RECOVERABLE:
             if timing.extra.get("declined") or code == "not_confirmed":
-                why = f"you did not allow it to {cmd.final}" if cmd.final else "you did not allow the next step"
+                why = f"you did not allow this: {cmd.final}" if cmd.final else "you did not allow the next step"
             else:
                 why = "the safety check blocked a step" if denied else f"a step failed: {error}"
             self.killswitch.trigger(why)

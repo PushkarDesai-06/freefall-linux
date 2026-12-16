@@ -106,6 +106,7 @@ class Config:
     # installed by Freefall, and never set by ./freefall.toml.
     codex_bin: str = ""
     codex_effort: str = "low"  # reasoning effort per planner turn; "" = the model's default
+    codex_fast: str = ""  # "on" | "off"; "" = as in the user's Codex settings
     claude_bin: str = ""
     claude_effort: str = "low"
 
