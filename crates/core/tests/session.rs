@@ -435,12 +435,66 @@ fn every_way_of_pressing_a_risky_button_asks() {
 #[test]
 fn keys_stop_when_another_app_takes_the_keyboard() {
     let mut t = Test::started(Mode::Drive, screen());
-    assert_eq!(t.line("hold ctrl"), Ok("virtual-input".into()));
+    assert_eq!(t.line("hold shift"), Ok("virtual-input".into()));
     t.state.borrow_mut().focus_moves_to = Some(WindowId(2));
     t.log();
     assert_eq!(t.line("type \"secret\""), err("off_target_window"));
     assert!(t.log().is_empty());
     assert!(t.state.borrow().held.is_empty());
+}
+
+#[test]
+fn a_yes_is_not_for_a_harmless_button_that_took_the_place() {
+    let mut t = Test::started(Mode::Drive, screen());
+    t.send_line("click 250 120 left", None);
+    assert_eq!(t.result(), None);
+    t.state.borrow_mut().elements[1].name = "Archive".into();
+    t.session.answer("local-c1", true).unwrap();
+    assert_eq!(t.result(), None, "asks again");
+    t.state.borrow_mut().elements.remove(1);
+    t.session.answer("local-c1", true).unwrap();
+    assert_eq!(t.result(), Some(err("stale_target")));
+    assert!(t.log().is_empty());
+}
+
+#[test]
+fn a_drag_that_goes_nowhere_is_a_click() {
+    let mut t = Test::started(Mode::Drive, screen());
+    t.send_line("drag 250 120 250 120", None);
+    assert_eq!(t.result(), None, "asks first");
+}
+
+#[test]
+fn a_window_that_opens_over_the_target_gets_no_click() {
+    let mut t = Test::started(Mode::Drive, screen());
+    t.state.borrow_mut().opens = Some(window(9, 90, "Dialog", RECT));
+    assert_eq!(t.line("click 150 120 left"), err("stale_target"));
+    assert!(t.log().iter().all(|l| !l.contains("down")));
+}
+
+#[test]
+fn a_notification_is_not_part_of_the_only_app() {
+    let mut t = Test::started(Mode::Drive, notes_only());
+    let all = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 1280.0,
+        h: 800.0,
+    };
+    t.state.borrow_mut().layers = vec![all];
+    assert_eq!(t.line("click 20 20 left"), Ok("virtual-input".into()));
+    t.state.borrow_mut().layers.push(RECT);
+    assert_eq!(t.line("click 20 20 left"), err("off_target_window"));
+}
+
+#[test]
+fn held_keys_count_towards_a_shortcut() {
+    let mut t = Test::started(Mode::Drive, screen());
+    assert_eq!(t.line("hold alt"), Ok("virtual-input".into()));
+    assert_eq!(t.line("hold tab"), err("blocked_shortcut"));
+    assert!(t.state.borrow().held.is_empty(), "an error lets go");
+    assert_eq!(t.line("hold ctrl"), Ok("virtual-input".into()));
+    assert_eq!(t.line("type \"w\""), err("blocked_shortcut"));
 }
 
 #[test]
@@ -544,7 +598,8 @@ fn drive_uses_real_input_and_keeps_off_shortcuts_and_its_own_panel() {
     }];
     assert_eq!(t.line("click 10 10 left"), err("own_window"));
     assert_eq!(t.line("drag 150 120 10 10"), err("own_window"));
-    assert_eq!(t.state.borrow().held, ["alt"]);
+    assert!(t.state.borrow().held.is_empty(), "an error lets go");
+    assert_eq!(t.line("hold alt"), Ok("virtual-input".into()));
     t.emit("computer.label.updated", json!({"label": "Listening"}));
     t.pump();
     assert!(

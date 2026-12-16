@@ -322,7 +322,8 @@ class Session:
         self.tasks.done(t.id)
         self.current = None
         await self.publish_tasks()
-        await self.label("Listening")
+        # Also when nothing else was said in between: the app waits for it.
+        await self.label("Listening", always=True)
 
     async def fail(self, t, code, message):
         self.stopped.add(t.id)

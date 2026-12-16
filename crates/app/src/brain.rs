@@ -5,10 +5,12 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
-use freefall_core::abort::Abort;
+use freefall_core::abort::{Abort, INTERRUPTED, StopReason};
 use freefall_core::transport::WsTransport;
 use serde_json::Value;
 
@@ -22,6 +24,26 @@ pub struct Brain {
     child: Option<Child>,
     port: u16,
     token: String,
+    /// Set when it is meant to stop.
+    dismissed: Arc<AtomicBool>,
+}
+
+/// A brain the user started, to work on the brain itself.
+pub fn own_port() -> Option<u16> {
+    std::env::var("FREEFALL_BRAIN_PORT").ok()?.parse().ok()
+}
+
+/// Where pictures go with this model: the address, and whether it is the
+/// company's own.
+pub fn recipient(model: &str) -> Option<(String, bool)> {
+    let asked = Command::new(program().ok()?)
+        .args(["recipient", "--provider", model])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let answer: Value = serde_json::from_slice(&asked.stdout).ok()?;
+    Some((answer["url"].as_str()?.into(), answer["usual"].as_bool()?))
 }
 
 /// `$FREEFALL_BRAIN`, the installed one, or the one of this checkout.
@@ -60,16 +82,14 @@ fn last_log_line() -> String {
 
 impl Brain {
     pub fn start(model: &str, abort: &Abort) -> Result<Brain, String> {
-        if let Some(port) = std::env::var("FREEFALL_BRAIN_PORT")
-            .ok()
-            .and_then(|p| p.parse().ok())
-        {
+        if let Some(port) = own_port() {
             let token = std::env::var("FREEFALL_BRAIN_TOKEN").unwrap_or_default();
             return Ok(Brain {
                 model: model.into(),
                 child: None,
                 port,
                 token,
+                dismissed: Arc::default(),
             });
         }
         let token = random_token()?;
@@ -99,6 +119,7 @@ impl Brain {
             child: Some(child),
             port: 0,
             token,
+            dismissed: Arc::default(),
         };
         brain.port = brain.ready(abort)?;
         Ok(brain)
@@ -111,15 +132,22 @@ impl Brain {
             .and_then(|c| c.stdout.take())
             .ok_or("the brain has no output")?;
         let (tx, rx) = channel();
-        // Keeps reading, so the brain can never block on a full pipe.
+        let (abort_all, dismissed) = (abort.clone(), self.dismissed.clone());
+        // Keeps reading, so the brain can never block on a full pipe. The end
+        // of it is the end of the brain, also in the middle of a long step.
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 tx.send(line).ok();
             }
+            if !dismissed.load(Ordering::SeqCst) {
+                abort_all.trip(StopReason::BrainLost);
+            }
         });
         let end = Instant::now() + START_LIMIT;
         while Instant::now() < end {
-            abort.check()?;
+            if abort.reason().is_some_and(|r| r != StopReason::BrainLost) {
+                return Err(INTERRUPTED.into());
+            }
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(line) => {
                     let ready = serde_json::from_str::<Value>(&line)
@@ -160,6 +188,7 @@ impl Drop for Brain {
         let Some(mut child) = self.child.take() else {
             return;
         };
+        self.dismissed.store(true, Ordering::SeqCst);
         drop(child.stdin.take());
         let end = Instant::now() + Duration::from_secs(3);
         while Instant::now() < end {

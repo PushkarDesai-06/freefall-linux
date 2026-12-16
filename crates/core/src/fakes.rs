@@ -28,6 +28,10 @@ pub struct State {
     pub interrupt_next_post: Option<StopReason>,
     /// Another window takes the keyboard during the next `post`.
     pub focus_moves_to: Option<WindowId>,
+    /// This opens on top of everything during the next `post`.
+    pub opens: Option<Window>,
+    /// Notifications and bars.
+    pub layers: Vec<Rect>,
     pub captures: Vec<String>,
     /// Changes the JPEG bytes, as a changed screen does.
     pub screen: u8,
@@ -182,12 +186,33 @@ impl Desktop for FakeDesktop {
         self.log(format!("type {text:?} in {}", window.app));
         Ok("window-keys")
     }
-    fn post(
-        &mut self,
-        events: &[InputEvent],
-        typing_in: Option<Process>,
-    ) -> Result<&'static str, String> {
+    fn spot(&mut self, x: f64, y: f64) -> Spot {
+        let s = self.state.borrow();
+        let hit = |r: &Rect| r.contains(x, y);
+        let window = s.windows.iter().find(|w| w.visible && hit(&w.rect));
+        let layers: Vec<u64> = (0..s.layers.len())
+            .filter(|i| hit(&s.layers[*i]))
+            .map(|i| i as u64)
+            .collect();
+        Spot {
+            window: window.map(|w| (w.id, w.process)),
+            covered: layers.iter().any(|i| s.layers[*i as usize] != SCREEN),
+            layers,
+        }
+    }
+    fn post(&mut self, events: &[InputEvent], guard: &Guard) -> Result<&'static str, String> {
         for event in events {
+            let opens = self.state.borrow_mut().opens.take();
+            if let Some(window) = opens {
+                self.state.borrow_mut().windows.insert(0, window);
+            }
+            let presses = matches!(event, InputEvent::ButtonDown(_) | InputEvent::Scroll { .. });
+            if presses
+                && let Some((x, y, spot)) = &guard.aimed_at
+                && self.spot(*x, *y) != *spot
+            {
+                return Err("stale_target: something else is there now".into());
+            }
             let interrupt = self.state.borrow_mut().interrupt_next_post.take();
             if let Some(reason) = interrupt {
                 self.abort.trip(reason);
@@ -198,8 +223,7 @@ impl Desktop for FakeDesktop {
                 s.active = Some(next);
             }
             let has_keyboard = s.windows.iter().find(|w| Some(w.id) == s.active);
-            if typing_in.is_some() && has_keyboard.map(|w| w.process) != typing_in {
-                s.held.clear();
+            if guard.typing_in.is_some() && has_keyboard.map(|w| w.process) != guard.typing_in {
                 return Err("off_target_window: another app took the keyboard".into());
             }
             match event {

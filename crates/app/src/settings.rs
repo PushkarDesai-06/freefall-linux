@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use freefall_core::protocol::Mode;
 use serde::{Deserialize, Serialize};
 
+use crate::brain;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -61,10 +63,10 @@ pub fn model_name(spec: &str) -> &str {
         .map_or(spec, |(_, name)| name)
 }
 
-/// Who receives pictures of the screen. None: they stay on this computer.
+/// Who receives pictures of the screen, going by the name of the model.
+/// None: they stay on this computer.
 pub fn company(spec: &str) -> Option<String> {
-    let vendor = spec.split(':').next().unwrap_or_default();
-    let vendor = vendor.trim().to_lowercase();
+    let vendor = vendor(spec);
     let name = match vendor.as_str() {
         "fake" => return None,
         "claude-code" | "anthropic" | "claude" => "Anthropic",
@@ -74,6 +76,37 @@ pub fn company(spec: &str) -> Option<String> {
         _ => return Some(format!("the {vendor} server you set up")),
     };
     Some(name.into())
+}
+
+fn vendor(spec: &str) -> String {
+    let vendor = spec.split(':').next().unwrap_or_default();
+    vendor.trim().to_lowercase()
+}
+
+/// Who really receives them: a vendor's address can be set to another server.
+fn recipient(spec: &str) -> Option<String> {
+    if let Some(port) = brain::own_port() {
+        return Some(format!("the brain you started on port {port}"));
+    }
+    let company = company(spec)?;
+    // These run their own programs, which have no address to set here.
+    if matches!(vendor(spec).as_str(), "claude-code" | "codex" | "chatgpt") {
+        return Some(company);
+    }
+    Some(name_recipient(
+        company,
+        &vendor(spec),
+        brain::recipient(spec),
+    ))
+}
+
+fn name_recipient(company: String, vendor: &str, found: Option<(String, bool)>) -> String {
+    let local = company.starts_with("the ");
+    match found {
+        Some((_, true)) if !local => company,
+        Some((url, _)) => format!("the {vendor} server at {url}"),
+        None => format!("the {vendor} server you set up"),
+    }
 }
 
 fn folder(variable: &str, fallback: &str) -> PathBuf {
@@ -117,7 +150,7 @@ impl Settings {
 
     /// The company still to be agreed to before anything is sent.
     pub fn must_agree(&self, model: &str) -> Option<String> {
-        company(model).filter(|c| !self.agreed.contains(c))
+        recipient(model).filter(|name| !self.agreed.contains(name))
     }
 }
 
@@ -133,11 +166,20 @@ mod tests {
         s.agreed.push("OpenAI".into());
         assert_eq!(asks(&s, "chatgpt:"), None);
         assert_eq!(asks(&s, "claude-code:opus").as_deref(), Some("Anthropic"));
-        assert_eq!(asks(&s, "Claude:x").as_deref(), Some("Anthropic"));
+        assert_eq!(company("Claude:x").as_deref(), Some("Anthropic"));
         assert_eq!(asks(&s, "fake:demo"), None);
-        s.agreed.extend(asks(&s, "ollama:x"));
-        assert_eq!(asks(&s, "ollama:y"), None);
-        assert!(asks(&s, "vllm:x").is_some());
+    }
+
+    #[test]
+    fn another_address_is_another_recipient() {
+        let name = |spec: &str, url: &str, usual: bool| {
+            name_recipient(company(spec).unwrap(), spec, Some((url.into(), usual)))
+        };
+        assert_eq!(name("openai", "https://api.openai.com/v1", true), "OpenAI");
+        let other = name("openai", "https://example.com/v1", false);
+        assert_eq!(other, "the openai server at https://example.com/v1");
+        let local = name("ollama", "http://localhost:11434/v1", true);
+        assert_eq!(local, "the ollama server at http://localhost:11434/v1");
     }
 
     #[test]

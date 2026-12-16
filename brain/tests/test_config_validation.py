@@ -53,3 +53,21 @@ def test_no_config_in_the_working_directory_is_read(tmp_path, monkeypatch):
     write(tmp_path, 'codex_bin = "/tmp/planted"\nprovider = "fake:demo"\n')
     cfg = load_config()
     assert cfg.codex_bin == "" and cfg.provider == "codex:"
+
+
+def test_the_app_learns_where_pictures_go(monkeypatch, tmp_path, capsys):
+    import json
+
+    from freefall.cli import main
+
+    empty = tmp_path / "config.toml"
+    empty.write_text("")
+
+    def ask(spec):
+        assert main(["recipient", "--provider", spec, "--config", str(empty)]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    monkeypatch.delenv("FREEFALL_OPENAI_BASE_URL", raising=False)
+    assert ask("openai-responses:x") == {"url": "https://api.openai.com/v1", "usual": True}
+    monkeypatch.setenv("FREEFALL_OPENAI_BASE_URL", "https://example.com/v1")
+    assert ask("openai:x") == {"url": "https://example.com/v1", "usual": False}

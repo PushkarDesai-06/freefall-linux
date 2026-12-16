@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_io::Timer;
@@ -18,6 +19,9 @@ use super::process;
 
 const CALL_LIMIT: Duration = Duration::from_millis(900);
 const WALK_LIMIT: Duration = Duration::from_millis(900);
+/// For one whole look at an app, however slowly it answers.
+const LOOK_LIMIT: Duration = Duration::from_millis(2500);
+const DESCRIBE_LIMIT: Duration = Duration::from_millis(1000);
 const MAX_NODES: usize = 3000;
 const MAX_DEPTH: usize = 60;
 const AT_ONCE: usize = 96;
@@ -33,13 +37,21 @@ struct Node {
     path: OwnedObjectPath,
 }
 
+/// Counts connections. A restarted bus hands out the same names again, so a
+/// handle is good only for the connection it came from.
+static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
+
 impl Node {
-    fn handle(&self) -> Handle {
-        Handle(format!("{}|{}", self.bus, self.path.as_str()))
+    fn handle(&self, connection: u64) -> Handle {
+        Handle(format!("{connection}|{}|{}", self.bus, self.path.as_str()))
     }
 
-    fn from_handle(handle: &Handle) -> Option<Node> {
-        let (bus, path) = handle.0.split_once('|')?;
+    fn from_handle(handle: &Handle, connection: u64) -> Option<Node> {
+        let (from, rest) = handle.0.split_once('|')?;
+        let (bus, path) = rest.split_once('|')?;
+        if from.parse() != Ok(connection) {
+            return None;
+        }
         Some(Node {
             bus: bus.into(),
             path: ObjectPath::try_from(path).ok()?.into(),
@@ -99,6 +111,7 @@ struct Seen {
 
 pub struct Access {
     bus: Connection,
+    connection: u64,
     apps: HashMap<u32, String>,
     /// Does this bus name belong to that process? Names are never used twice.
     kin: RefCell<HashMap<(String, u32), bool>>,
@@ -115,6 +128,23 @@ async fn in_time<T>(limit: Duration, work: impl Future<Output = T>) -> Option<T>
     let work = work.fuse();
     pin_mut!(timer, work);
     match select(work, timer).await {
+        futures_util::future::Either::Left((result, _)) => Some(result),
+        futures_util::future::Either::Right(_) => None,
+    }
+}
+
+/// For work that only reads. Ends early when the user stops the agent.
+async fn look<T>(abort: &Abort, work: impl Future<Output = T>) -> Option<T> {
+    let patience = async {
+        let end = Instant::now() + LOOK_LIMIT;
+        while abort.check().is_ok() && Instant::now() < end {
+            Timer::after(Duration::from_millis(20)).await;
+        }
+    }
+    .fuse();
+    let work = work.fuse();
+    pin_mut!(patience, work);
+    match select(work, patience).await {
         futures_util::future::Either::Left((result, _)) => Some(result),
         futures_util::future::Either::Right(_) => None,
     }
@@ -146,6 +176,7 @@ impl Access {
                 .map_err(|e| format!("cannot join the accessibility bus: {e}"))?;
             Ok(Access {
                 bus,
+                connection: CONNECTIONS.fetch_add(1, Ordering::Relaxed),
                 apps: HashMap::new(),
                 kin: RefCell::default(),
                 abort,
@@ -171,8 +202,10 @@ impl Access {
         if let Some(known) = self.kin.borrow().get(&key) {
             return *known;
         }
-        let owner = self.pid_of(&node.bus).await;
-        let within = owner.is_some_and(|owner| process::belongs_to(owner, pid));
+        let Some(owner) = self.pid_of(&node.bus).await else {
+            return false;
+        };
+        let within = process::belongs_to(owner, pid);
         self.kin.borrow_mut().insert(key, within);
         within
     }
@@ -232,6 +265,16 @@ impl Access {
             .collect()
     }
 
+    async fn own_children(&self, node: &Node, pid: u32) -> Vec<Node> {
+        let mut own = self.children(node).await;
+        for i in (0..own.len()).rev() {
+            if !self.within(&own[i], pid).await {
+                own.remove(i);
+            }
+        }
+        own
+    }
+
     async fn states(&self, node: &Node) -> States {
         let words: Vec<u32> = self
             .call(node, "Accessible", "GetState")
@@ -256,6 +299,7 @@ impl Access {
     async fn look(
         &self,
         node: Node,
+        pid: u32,
         depth: usize,
         parent: Option<usize>,
     ) -> Option<(Seen, Vec<Node>)> {
@@ -263,7 +307,7 @@ impl Access {
             self.call::<u32>(&node, "Accessible", "GetRole"),
             self.states(&node),
             self.extents(&node),
-            self.children(&node)
+            self.own_children(&node, pid)
         );
         let seen = Seen {
             node,
@@ -315,7 +359,7 @@ impl Access {
             bus,
             path: ObjectPath::try_from(ROOT).ok()?.into(),
         };
-        let frames = self.children(&root).await;
+        let frames = self.own_children(&root, window.process.pid).await;
         let facts = join_all(frames.iter().map(|f| async {
             let (name, rect, states) = join!(
                 self.text_property(f, "Name"),
@@ -365,7 +409,7 @@ impl Access {
                 }
                 let looks = batch
                     .iter()
-                    .map(|(node, parent)| self.look(node.clone(), depth, *parent));
+                    .map(|(node, parent)| self.look(node.clone(), pid, depth, *parent));
                 for (one, children) in join_all(looks).await.into_iter().flatten() {
                     let hidden = depth > 0 && !one.states.has(States::SHOWING);
                     let elsewhere =
@@ -379,11 +423,7 @@ impl Access {
                     }
                     let index = seen.len();
                     seen.push(one);
-                    for child in children {
-                        if self.within(&child, pid).await {
-                            next.push((child, Some(index)));
-                        }
-                    }
+                    next.extend(children.into_iter().map(|c| (c, Some(index))));
                 }
             }
             level = next;
@@ -392,7 +432,7 @@ impl Access {
         seen
     }
 
-    async fn describe(&self, seen: &Seen, dx: f64, dy: f64) -> Element {
+    async fn describe(&self, seen: &Seen, pid: u32, dx: f64, dy: f64) -> Element {
         let node = &seen.node;
         let role = role(seen.role_number);
         let secret = seen.role_number == PASSWORD_TEXT
@@ -415,7 +455,7 @@ impl Access {
             name = self.own_text(node).await;
         }
         if name.is_empty() && !matches!(role, "field" | "group" | "window") {
-            name = self.name_from_inside(node).await;
+            name = self.name_from_inside(node, pid).await;
         }
         let clean = |s: String| {
             s.split_whitespace()
@@ -427,7 +467,7 @@ impl Access {
         };
         let r = seen.rect;
         Element {
-            handle: node.handle(),
+            handle: node.handle(self.connection),
             role,
             name: clean(name),
             description: clean(description),
@@ -504,10 +544,10 @@ impl Access {
         text.replace(PLACE_OF_A_CHILD, " ").trim().to_string()
     }
 
-    async fn name_from_inside(&self, node: &Node) -> String {
+    async fn name_from_inside(&self, node: &Node, pid: u32) -> String {
         let mut level = vec![node.clone()];
         for _ in 0..3 {
-            let children = join_all(level.iter().map(|n| self.children(n))).await;
+            let children = join_all(level.iter().map(|n| self.own_children(n, pid))).await;
             level = children.into_iter().flatten().take(12).collect();
             let names = join_all(level.iter().map(|n| self.text_property(n, "Name"))).await;
             let name = names
@@ -523,20 +563,37 @@ impl Access {
         String::new()
     }
 
+    /// Runs a look at `window`, given up on when it takes too long.
+    fn looking<T>(
+        &mut self,
+        work: impl AsyncFnOnce(&mut Access) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let abort = self.abort.clone();
+        let seen = wait(look(&abort, work(self)));
+        abort.check()?;
+        seen.unwrap_or_else(|| Err("stale_target: the app does not answer".into()))
+    }
+
     pub fn elements(&mut self, window: &Window) -> Result<Vec<Element>, String> {
-        wait(async {
-            let (frame, dx, dy) = self
+        let pid = window.process.pid;
+        self.looking(async |access| {
+            let (frame, dx, dy) = access
                 .frame(window)
                 .await
                 .ok_or("this app does not share its controls")?;
-            let seen = self.walk(frame, window.process.pid, None).await;
+            let seen = access.walk(frame, pid, None).await;
             let listed: Vec<&Seen> = seen
                 .iter()
                 .filter(|s| !matches!(role(s.role_number), "group" | "window") && s.rect.w > 0.0)
                 .collect();
+            let end = Instant::now() + DESCRIBE_LIMIT;
             let mut out = Vec::with_capacity(listed.len());
             for batch in listed.chunks(AT_ONCE) {
-                out.extend(join_all(batch.iter().map(|s| self.describe(s, dx, dy))).await);
+                let all = batch.iter().map(|s| access.describe(s, pid, dx, dy));
+                out.extend(join_all(all).await);
+                if Instant::now() > end {
+                    break;
+                }
             }
             Ok(out)
         })
@@ -549,29 +606,27 @@ impl Access {
         x: f64,
         y: f64,
     ) -> Result<Option<Element>, String> {
-        wait(async {
-            let Some((frame, dx, dy)) = self.frame(window).await else {
+        let pid = window.process.pid;
+        self.looking(async |access| {
+            let Some((frame, dx, dy)) = access.frame(window).await else {
                 return Ok(None);
             };
             let (x, y) = (x - dx, y - dy);
-            let seen = self.walk(frame, window.process.pid, Some((x, y))).await;
+            let seen = access.walk(frame, pid, Some((x, y))).await;
             let here = (0..seen.len()).filter(|i| seen[*i].rect.contains(x, y));
-            let Some(deepest) = here.max_by_key(|i| (seen[*i].depth, *i)) else {
-                return Ok(None);
-            };
-            let mut at = Some(deepest);
+            let mut at = here.max_by_key(|i| (seen[*i].depth, *i));
             while let Some(i) = at {
                 let one = &seen[i];
-                match role(one.role_number) {
+                let found = match role(one.role_number) {
                     "window" => break,
                     // A label or a box counts only when a click does something.
                     "group" | "text" | "image" => {
-                        let names = self.action_names(&one.node).await;
-                        if exact_press(&names).is_some() {
-                            return Ok(Some(self.describe(one, dx, dy).await));
-                        }
+                        exact_press(&access.action_names(&one.node).await).is_some()
                     }
-                    _ => return Ok(Some(self.describe(one, dx, dy).await)),
+                    _ => true,
+                };
+                if found {
+                    return Ok(Some(access.describe(one, pid, dx, dy).await));
                 }
                 at = one.parent;
             }
@@ -580,19 +635,20 @@ impl Access {
     }
 
     pub fn reread(&mut self, window: &Window, handle: &Handle) -> Result<Option<Element>, String> {
-        wait(async {
-            let Some(node) = Node::from_handle(handle) else {
+        let pid = window.process.pid;
+        let Some(node) = Node::from_handle(handle, self.connection) else {
+            return Ok(None);
+        };
+        self.looking(async |access| {
+            let Some((_, dx, dy)) = access.frame(window).await else {
                 return Ok(None);
             };
-            let Some((_, dx, dy)) = self.frame(window).await else {
-                return Ok(None);
-            };
-            if !self.within(&node, window.process.pid).await {
+            if !access.within(&node, pid).await {
                 return Ok(None);
             }
-            match self.look(node, 0, None).await {
+            match access.look(node, pid, 0, None).await {
                 Some((seen, _)) if seen.states.has(States::SHOWING) => {
-                    Ok(Some(self.describe(&seen, dx, dy).await))
+                    Ok(Some(access.describe(&seen, pid, dx, dy).await))
                 }
                 _ => Ok(None),
             }
@@ -618,7 +674,7 @@ impl Access {
 
     pub fn press(&mut self, handle: &Handle) -> bool {
         wait(async {
-            let Some(node) = Node::from_handle(handle) else {
+            let Some(node) = Node::from_handle(handle, self.connection) else {
                 return false;
             };
             let Some(which) = pick_action(&self.action_names(&node).await) else {
@@ -643,9 +699,12 @@ impl Access {
 
     pub fn focus(&mut self, handle: &Handle) -> bool {
         wait(async {
-            let Some(node) = Node::from_handle(handle) else {
+            let Some(node) = Node::from_handle(handle, self.connection) else {
                 return false;
             };
+            if self.abort.check().is_err() {
+                return false;
+            }
             self.call::<bool>(&node, "Component", "GrabFocus")
                 .await
                 .unwrap_or(false)
@@ -655,7 +714,7 @@ impl Access {
     /// Insert at the cursor of a field, as typing would.
     pub fn insert(&mut self, handle: &Handle, text: &str) -> bool {
         wait(async {
-            let Some(node) = Node::from_handle(handle) else {
+            let Some(node) = Node::from_handle(handle, self.connection) else {
                 return false;
             };
             if !self.states(&node).await.has(States::EDITABLE) {
@@ -673,7 +732,7 @@ impl Access {
             let inserted: Option<bool> = self
                 .call_with(&node, "EditableText", "InsertText", &(caret, text, length))
                 .await;
-            if inserted == Some(true) {
+            if inserted == Some(true) && self.abort.check().is_ok() {
                 // GTK 4 leaves the cursor in front of what was inserted.
                 self.call_with::<_, bool>(&node, "Text", "SetCaretOffset", &(caret + length))
                     .await;
@@ -684,17 +743,21 @@ impl Access {
 
     /// The field with the keyboard focus inside a window.
     pub fn focused_field(&mut self, window: &Window) -> Option<Handle> {
-        wait(async {
-            let (frame, _, _) = self.frame(window).await?;
-            let seen = self.walk(frame, window.process.pid, None).await;
+        let found = self.looking(async |access| {
+            let Some((frame, _, _)) = access.frame(window).await else {
+                return Ok(None);
+            };
+            let seen = access.walk(frame, window.process.pid, None).await;
             let typed = |s: &&Seen| s.states.has(States::FOCUSED) && s.states.has(States::EDITABLE);
-            seen.iter().rev().find(typed).map(|s| s.node.handle())
-        })
+            let field = seen.iter().rev().find(typed);
+            Ok(field.map(|s| s.node.handle(access.connection)))
+        });
+        found.ok().flatten()
     }
 
     pub fn can_focus(&mut self, handle: &Handle) -> bool {
         wait(async {
-            let Some(node) = Node::from_handle(handle) else {
+            let Some(node) = Node::from_handle(handle, self.connection) else {
                 return false;
             };
             self.states(&node).await.has(States::FOCUSABLE)
@@ -829,7 +892,9 @@ mod tests {
             bus: ":1.7".into(),
             path,
         };
-        assert_eq!(Node::from_handle(&node.handle()), Some(node));
-        assert_eq!(Node::from_handle(&Handle("nonsense".into())), None);
+        let handle = node.handle(4);
+        assert_eq!(Node::from_handle(&handle, 5), None, "the bus restarted");
+        assert_eq!(Node::from_handle(&handle, 4), Some(node));
+        assert_eq!(Node::from_handle(&Handle("nonsense".into()), 4), None);
     }
 }

@@ -8,7 +8,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::abort::{Abort, INTERRUPTED, StopReason};
-use crate::desktop::{Desktop, Element, ElementAction, Handle, Process, Rect, Window, WindowId};
+use crate::desktop::{
+    Desktop, Element, ElementAction, Guard, Handle, Process, Rect, Spot, Window, WindowId,
+};
 use crate::lines::{self, Line, Shape};
 use crate::media;
 use crate::plan::{self, Mapping};
@@ -97,7 +99,8 @@ enum Pending {
 /// What exactly the user said yes to.
 #[derive(Debug, Clone, PartialEq)]
 enum Approval {
-    /// An element by its number. Its name is compared before it is used.
+    /// An element by its number. Its table never changes, and the element is
+    /// compared with it before it is used.
     Numbered,
     /// What was under the point when the user was asked.
     Seen(Option<Seen>),
@@ -173,6 +176,8 @@ pub struct Session<T: Transport, D: Desktop> {
     pending: Option<Pending>,
     open_asks: Vec<OpenAsk>,
     approved: HashMap<String, Approval>,
+    /// What the last step had to let go of because it failed.
+    released: Vec<String>,
     last_error: Option<String>,
     updates: Vec<Update>,
 }
@@ -216,6 +221,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             pending: None,
             open_asks: Vec::new(),
             approved: HashMap::new(),
+            released: Vec::new(),
             last_error: None,
             updates: Vec::new(),
         };
@@ -318,6 +324,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             && self.cfg.scope.app().is_some()
             && let Some(window) = self.window(self.aim)
         {
+            self.desktop.wait_for_turn()?;
             self.desktop.focus(&window)?;
         }
         self.last_jpeg.clear();
@@ -385,13 +392,14 @@ impl<T: Transport, D: Desktop> Session<T, D> {
 
     /// Stop the task now and let go of everything.
     pub fn stop(&mut self, reason: StopReason) -> Result<(), String> {
-        let released = self.desktop.release_all();
+        let mut released = std::mem::take(&mut self.released);
+        released.extend(self.desktop.release_all());
         if !self.running {
             return Ok(());
         }
         let scope = match reason {
             StopReason::UserInput => NackScope::UserInput,
-            StopReason::Escape => NackScope::Escape,
+            StopReason::Escape | StopReason::BrainLost => NackScope::Escape,
         };
         let waiting = match self.pending.take() {
             Some(Pending::Wait { id, .. }) => Some(id),
@@ -406,6 +414,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         let summary = match reason {
             StopReason::UserInput => "Stopped because you took over",
             StopReason::Escape => "Stopped",
+            StopReason::BrainLost => "Stopped because the brain is gone",
         };
         self.finished(false, summary.into());
         self.send(
@@ -736,8 +745,10 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         let wire: Vec<AxElement> = rows.iter().map(|(row, _)| row.clone()).collect();
         if let Some(last) = self.tables.back_mut()
             && last.size == mapping.size
-            && last.window.id == window.id
-            && last.rows.iter().map(|(row, _)| row).eq(wire.iter())
+            && (last.window.id, last.window.process) == (window.id, window.process)
+            && last.rows.len() == rows.len()
+            && (last.rows.iter().zip(&rows))
+                .all(|((a, old), (b, new))| a == b && old.handle == new.handle)
         {
             last.rows = rows;
             last.window = window;
@@ -1030,17 +1041,25 @@ impl<T: Transport, D: Desktop> Session<T, D> {
     }
 
     fn act(&mut self, c: &WireCommand, line: &Line) -> Result<Outcome, String> {
-        if let Line::Open { name } = line {
-            return self.open_app(name);
+        if self.cfg.mode != Mode::Drive {
+            return match line {
+                Line::Open { name } => self.open_app(name),
+                line if line.element().is_some() => self.act_on_element(c, line),
+                line => self.act_in_background(c, line),
+            };
         }
-        if line.element().is_some() {
-            return self.act_on_element(c, line);
+        self.released.clear();
+        let turn = self.desktop.wait_for_turn();
+        let result = turn.and_then(|()| match line {
+            Line::Open { name } => self.open_app(name),
+            line if line.element().is_some() => self.act_on_element(c, line),
+            line => self.drive(c, line),
+        });
+        if result.is_err() {
+            // The model plans anew from here and may not know what it held.
+            self.released = self.desktop.release_all();
         }
-        if self.cfg.mode == Mode::Drive {
-            self.drive(c, line)
-        } else {
-            self.act_in_background(c, line)
-        }
+        result
     }
 
     fn open_app(&mut self, name: &str) -> Result<Outcome, String> {
@@ -1119,7 +1138,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             _ => ElementAction::Focus,
         };
         if action == ElementAction::Press
-            && let Some(ask) = self.ask_first(c, &window, &element)
+            && let Some(ask) = self.ask_first(c, &window, &element)?
         {
             return Ok(ask);
         }
@@ -1165,15 +1184,18 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         c: &WireCommand,
         window: &Window,
         element: &Element,
-    ) -> Option<Outcome> {
-        let about = Seen::of(window, element);
-        if !self.cfg.confirmations || !risk::is_risky(&about.name) {
-            return None;
+    ) -> Result<Option<Outcome>, String> {
+        if !self.cfg.confirmations {
+            return Ok(None);
         }
+        let about = Seen::of(window, element);
         match self.approved.get(&c.cmd_id) {
-            Some(Approval::Numbered) => return None,
-            Some(Approval::Seen(Some(seen))) if *seen == about => return None,
-            _ => {}
+            Some(Approval::Numbered) => return Ok(None),
+            Some(Approval::Seen(Some(seen))) if *seen == about => return Ok(None),
+            // The yes was for something else, whatever this one is called.
+            Some(Approval::Seen(_)) => {}
+            None if risk::is_risky(element) => {}
+            None => return Ok(None),
         }
         let id = format!("local-{}", c.cmd_id);
         self.updates.push(Update::Ask {
@@ -1182,12 +1204,12 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             seconds: LOCAL_ASK.as_secs_f64(),
         });
         self.desktop.user_turn(true);
-        Some(Outcome::Later(Pending::Ask {
+        Ok(Some(Outcome::Later(Pending::Ask {
             id,
             command: c.clone(),
             about,
             until: Instant::now() + LOCAL_ASK,
-        }))
+        })))
     }
 
     fn act_in_background(&mut self, c: &WireCommand, line: &Line) -> Result<Outcome, String> {
@@ -1212,7 +1234,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
                 if element.secret || element.role == "field" {
                     return self.use_element(&window, &element, &ElementAction::Focus);
                 }
-                if let Some(ask) = self.ask_first(c, &window, &element) {
+                if let Some(ask) = self.ask_first(c, &window, &element)? {
                     return Ok(ask);
                 }
                 self.use_element(&window, &element, &ElementAction::Press)
@@ -1305,78 +1327,119 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             Line::Drag { x1, y1, x2, y2 } => vec![(*x1, *y1), (*x2, *y2)],
             _ => vec![],
         };
+        let mut spots = Vec::new();
         for (x, y) in &places {
             let (x, y) = mapping.to_desktop(*x, *y)?;
-            self.drive_target(x, y)?;
+            spots.push((x, y, self.drive_target(x, y)?));
         }
-        let mut typing_in = None;
+        let mut guard = Guard {
+            aimed_at: spots.into_iter().next(),
+            ..Default::default()
+        };
         match line {
-            Line::Click { x, y, .. } => {
-                let (x, y) = mapping.to_desktop(*x, *y)?;
-                let window = self.window_at(&mapping, x, y);
-                if let Some(ask) = self.ask_at(c, window, x, y) {
+            // A drag presses where it starts.
+            Line::Click { .. } | Line::Drag { .. } => {
+                if let Some((x, y, spot)) = &guard.aimed_at
+                    && let Some(ask) = self.ask_at(c, spot, *x, *y)?
+                {
                     return Ok(ask);
                 }
             }
             Line::HoldMouse { .. } => {
                 let (x, y) = self.desktop.pointer().ok_or("input_failed: no pointer")?;
-                self.drive_target(x, y)?;
-                let window = self.top_window(x, y);
-                if let Some(ask) = self.ask_at(c, window, x, y) {
+                let spot = self.drive_target(x, y)?;
+                if let Some(ask) = self.ask_at(c, &spot, x, y)? {
                     return Ok(ask);
                 }
+                guard.aimed_at = Some((x, y, spot));
             }
-            Line::Press { keys } => {
-                let mut all = self.desktop.held();
-                all.extend(keys.iter().cloned());
-                typing_in = self.check_keyboard(&all)?;
+            Line::Press { keys } => guard.typing_in = self.check_keyboard(keys)?,
+            Line::Hold { key } => {
+                guard.typing_in = self.check_keyboard(std::slice::from_ref(key))?
             }
-            Line::Hold { key } => typing_in = self.check_keyboard(std::slice::from_ref(key))?,
-            Line::Type { .. } => typing_in = self.check_keyboard(&[])?,
+            Line::Type { text } => {
+                self.check_text(text)?;
+                guard.typing_in = self.check_keyboard(&[])?;
+            }
             _ => {}
         }
         self.show_agent(line, &mapping);
-        self.desktop.post(&events, typing_in).map(via)
-    }
-
-    fn top_window(&mut self, x: f64, y: f64) -> Option<Window> {
-        let windows = self.desktop.windows();
-        windows
-            .into_iter()
-            .find(|w| w.visible && w.rect.contains(x, y))
+        self.desktop.post(&events, &guard).map(via)
     }
 
     fn ask_at(
         &mut self,
         c: &WireCommand,
-        window: Option<Window>,
+        spot: &Spot,
         x: f64,
         y: f64,
-    ) -> Option<Outcome> {
-        let window = window.filter(|_| self.cfg.confirmations)?;
-        let element = self.desktop.element_at(&window, x, y).ok()??;
-        self.ask_first(c, &window, &element)
+    ) -> Result<Option<Outcome>, String> {
+        let window = self.window(spot.window.map(|(id, _)| id));
+        let element = match &window {
+            // Apps without accessibility still work through the picture.
+            Some(window) => self.desktop.element_at(window, x, y).unwrap_or_default(),
+            None => None,
+        };
+        match (window, element) {
+            (Some(window), Some(element)) => self.ask_first(c, &window, &element),
+            _ => match self.approved.get(&c.cmd_id) {
+                Some(Approval::Seen(Some(_))) => {
+                    Err("stale_target: what the user said yes to is gone".into())
+                }
+                _ => Ok(None),
+            },
+        }
     }
 
-    fn drive_target(&mut self, x: f64, y: f64) -> Result<(), String> {
+    fn drive_target(&mut self, x: f64, y: f64) -> Result<Spot, String> {
         if self.desktop.own_panels().iter().any(|p| p.contains(x, y)) {
             return Err("own_window".into());
         }
-        if self.cfg.scope.app().is_some() {
-            let top = self.top_window(x, y);
-            if !top.is_some_and(|w| self.cfg.scope.allows(&w)) {
-                return Err("off_target_window".into());
+        let spot = self.desktop.spot(x, y);
+        if let Some((process, _)) = self.cfg.scope.app()
+            && (spot.covered || spot.window.is_none_or(|(_, owner)| owner != process))
+        {
+            return Err("off_target_window".into());
+        }
+        Ok(spot)
+    }
+
+    /// Keys that are down already are part of every shortcut.
+    fn check_shortcut(&mut self, keys: &[String]) -> Result<(), String> {
+        let mut all = self.desktop.held();
+        all.retain(|k| !k.starts_with("mouse ") && !keys.contains(k));
+        all.extend(keys.iter().cloned());
+        if all.iter().any(|k| k == "super") || self.desktop.takes_shortcut(&all) {
+            return Err("blocked_shortcut".into());
+        }
+        Ok(())
+    }
+
+    fn check_text(&mut self, text: &str) -> Result<(), String> {
+        let held = self.desktop.held();
+        if held
+            .iter()
+            .any(|k| matches!(k.as_str(), "ctrl" | "alt" | "super"))
+        {
+            return Err("blocked_shortcut: let go of the held keys before typing".into());
+        }
+        let letters: std::collections::BTreeSet<char> =
+            text.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        for letter in letters {
+            let key = letter.to_ascii_lowercase().to_string();
+            if letter.is_ascii_uppercase() {
+                self.check_shortcut(&["shift".into(), key])?;
+            } else {
+                self.check_shortcut(&[key])?;
             }
         }
         Ok(())
     }
 
-    /// The app that has the keyboard, when keys may go to it.
+    /// The app that has the keyboard, when these keys may go to it.
     fn check_keyboard(&mut self, keys: &[String]) -> Result<Option<Process>, String> {
-        if keys.iter().any(|k| k == "super")
-            || (!keys.is_empty() && self.desktop.takes_shortcut(keys))
-        {
-            return Err("blocked_shortcut".into());
+        if !keys.is_empty() {
+            self.check_shortcut(keys)?;
         }
         let active = self.desktop.active();
         let window = self.window(active);

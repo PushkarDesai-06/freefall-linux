@@ -12,9 +12,15 @@ brains="$data/freefall/brains"
 entry="$data/applications/freefall.desktop"
 icon="$data/icons/hicolor/scalable/apps/freefall.svg"
 
+# One at a time: each takes away what the others left behind.
+mkdir -p "$data/freefall"
+exec 9> "$data/freefall/install.lock"
+flock -n 9 || { echo "Another install of Freefall is running." >&2; exit 1; }
+quit_app() { if [[ -x "$bin/freefall" ]]; then "$bin/freefall" quit >/dev/null 2>&1 9>&- || true; fi; }
+
 if [[ "${1:-}" == "--remove" ]]; then
-  [[ -x "$bin/freefall" ]] && "$bin/freefall" quit >/dev/null 2>&1 || true
-  rm -rf "$brain" "$brains"
+  quit_app
+  rm -rf "$brain" "$brains" "$data/freefall/install.lock"
   rm -f "$bin/freefall" "$entry" "$icon"
   echo "Removed. Your settings are still in ${XDG_CONFIG_HOME:-$HOME/.config}/freefall."
   exit 0
@@ -42,9 +48,9 @@ python3 -m venv "$new"
 "$new/bin/freefall-brain" --version >/dev/null
 
 # Nothing of the installed version was touched up to here.
-[[ -x "$bin/freefall" ]] && "$bin/freefall" quit >/dev/null 2>&1 || true
+quit_app
 ln -sfn "$new" "$new.link"
-[[ -d "$brain" && ! -L "$brain" ]] && rm -rf "$brain"
+if [[ -d "$brain" && ! -L "$brain" ]]; then mv "$brain" "$brains/before"; fi
 mv -T "$new.link" "$brain"
 trap - EXIT
 find "$brains" -mindepth 1 -maxdepth 1 ! -path "$new" -exec rm -rf {} +

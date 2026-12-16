@@ -160,6 +160,12 @@ enum Request<'a> {
     Window(&'a WindowFrame),
 }
 
+/// Asked right before a key or a button goes down.
+pub struct Checks<'a> {
+    pub may_type: &'a dyn Fn() -> Result<(), String>,
+    pub may_press: &'a dyn Fn() -> Result<(), String>,
+}
+
 impl Wayland {
     pub fn connect() -> Result<Wayland, String> {
         let connection = Connection::connect_to_env()
@@ -352,27 +358,36 @@ impl Wayland {
     }
 
     /// Post events. `monitors`: names and places, to aim the pointer.
-    /// `may_type` is asked before every key.
     pub fn post(
         &mut self,
         events: &[InputEvent],
         monitors: &[(String, Rect)],
         abort: &Abort,
-        may_type: &dyn Fn() -> Result<(), String>,
+        checks: &Checks,
     ) -> Result<(), String> {
         for event in events {
             abort.check()?;
-            if matches!(event, InputEvent::KeyDown(_)) {
-                may_type()?;
-            }
             match event {
                 InputEvent::MoveTo { x, y } => self.move_to(*x, *y, monitors)?,
-                InputEvent::ButtonDown(b) => self.button(*b, true)?,
+                InputEvent::ButtonDown(b) => {
+                    (checks.may_press)()?;
+                    abort.check()?;
+                    self.button(*b, true)?;
+                }
                 InputEvent::ButtonUp(b) => self.button(*b, false)?,
-                InputEvent::Scroll { dx, dy } => self.scroll(*dx, *dy, abort)?,
-                InputEvent::KeyDown(key) => self.key(key, true)?,
+                InputEvent::Scroll { dx, dy } => {
+                    (checks.may_press)()?;
+                    self.scroll(*dx, *dy, abort)?;
+                }
+                InputEvent::KeyDown(key) => {
+                    // This can take a while, so it comes before the checks.
+                    self.ready_for_keys()?;
+                    (checks.may_type)()?;
+                    abort.check()?;
+                    self.key(key, true)?;
+                }
                 InputEvent::KeyUp(key) => self.key(key, false)?,
-                InputEvent::Text(text) => self.text(text, abort, may_type)?,
+                InputEvent::Text(text) => self.text(text, abort, checks)?,
                 InputEvent::Pause { ms } => {
                     self.pump()?;
                     abort.sleep(Duration::from_millis(*ms))?;
@@ -463,6 +478,7 @@ impl Wayland {
                 .clamp(1.0, 60.0) as u32;
             let sign = amount.signum() as i32;
             for _ in 0..notches {
+                abort.check()?;
                 pointer.axis_source(AxisSource::Wheel);
                 pointer.axis_discrete(self.time(), axis, 15.0 * sign as f64, sign);
                 pointer.frame();
@@ -520,14 +536,16 @@ impl Wayland {
         }
     }
 
+    fn ready_for_keys(&mut self) -> Result<(), String> {
+        if self.keyboard.is_none() {
+            self.load_keymap(Vec::new())?;
+        }
+        Ok(())
+    }
+
     fn key(&mut self, key: &str, down: bool) -> Result<(), String> {
         let code = keys::evdev(key).ok_or("input_failed: unknown key")?;
-        let extra = self
-            .keyboard
-            .as_ref()
-            .map(|k| k.extra.clone())
-            .unwrap_or_default();
-        self.load_keymap(extra)?;
+        self.ready_for_keys()?;
         self.held_keys.retain(|k| k != key);
         if down {
             self.held_keys.push(key.to_string());
@@ -537,12 +555,7 @@ impl Wayland {
         Ok(())
     }
 
-    fn text(
-        &mut self,
-        text: &str,
-        abort: &Abort,
-        may_type: &dyn Fn() -> Result<(), String>,
-    ) -> Result<(), String> {
+    fn text(&mut self, text: &str, abort: &Abort, checks: &Checks) -> Result<(), String> {
         let mut extra: Vec<char> = Vec::new();
         for c in text.chars().filter(|c| keys::us_key(*c).is_none()) {
             if c.is_control() {
@@ -555,14 +568,14 @@ impl Wayland {
         if extra.len() > SPARE_KEYS.len() {
             let half = text.chars().count() / 2;
             let split = text.char_indices().nth(half).map_or(0, |(i, _)| i);
-            self.text(&text[..split], abort, may_type)?;
-            return self.text(&text[split..], abort, may_type);
+            self.text(&text[..split], abort, checks)?;
+            return self.text(&text[split..], abort, checks);
         }
         self.load_keymap(extra.clone())?;
         let held = self.mask();
         for c in text.chars() {
+            (checks.may_type)()?;
             abort.check()?;
-            may_type()?;
             let (code, shift) = match extra.iter().position(|e| *e == c) {
                 Some(i) => (SPARE_KEYS[i] - 8, false),
                 None => keys::us_key(c).ok_or("input_failed: no key for a character")?,

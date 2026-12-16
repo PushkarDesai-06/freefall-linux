@@ -91,6 +91,27 @@ pub struct Opened {
     pub window: Option<WindowId>,
 }
 
+/// What a click at one place would reach.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Spot {
+    pub window: Option<(WindowId, Process)>,
+    /// Bars, notifications and launchers above it, the topmost first or last
+    /// but always in the same order.
+    pub layers: Vec<u64>,
+    /// One of them surely takes the click. A layer as large as the screen may
+    /// let it through, like the frame some desktops draw around everything.
+    pub covered: bool,
+}
+
+/// What has to be true still at the moment input goes out.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Guard {
+    /// Every key must go to this app.
+    pub typing_in: Option<Process>,
+    /// A button press or the wheel at this place must reach this.
+    pub aimed_at: Option<(f64, f64, Spot)>,
+}
+
 /// Errors are the codes in `x-client-errors` of the protocol file, optionally
 /// followed by ": detail".
 pub trait Desktop {
@@ -101,6 +122,12 @@ pub trait Desktop {
     fn new_task(&mut self) {}
     /// A question is open, so the mouse is the user's until it is answered.
     fn user_turn(&mut self, _on: bool) {}
+    /// Drive mode: wait until the user's hand has left the mouse. Comes before
+    /// looking at what is under the pointer, so that the look is fresh.
+    fn wait_for_turn(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn spot(&mut self, x: f64, y: f64) -> Spot;
     /// Topmost first.
     fn windows(&mut self) -> Vec<Window>;
     fn active(&mut self) -> Option<WindowId>;
@@ -137,13 +164,10 @@ pub trait Desktop {
     ) -> Result<&'static str, String>;
     fn type_in(&mut self, window: &Window, text: &str) -> Result<&'static str, String>;
 
-    /// Real pointer and keyboard input (Drive mode). With `typing_in`, every
-    /// key is checked to still go to that app. Nothing stays held on an error.
-    fn post(
-        &mut self,
-        events: &[InputEvent],
-        typing_in: Option<Process>,
-    ) -> Result<&'static str, String>;
+    /// Real pointer and keyboard input (Drive mode). `guard` is checked right
+    /// before every key and button. After an error the session lets go of
+    /// everything.
+    fn post(&mut self, events: &[InputEvent], guard: &Guard) -> Result<&'static str, String>;
     /// Keys and buttons held down by `post`.
     fn held(&self) -> Vec<String>;
     fn release_all(&mut self) -> Vec<String>;

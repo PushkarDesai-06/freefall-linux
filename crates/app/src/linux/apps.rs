@@ -251,22 +251,42 @@ impl Apps {
 }
 
 impl App {
-    pub fn owns(&self, class: &str, initial_class: &str) -> bool {
-        let last = self.id.rsplit('.').next().unwrap_or_default();
-        let binary = self
-            .command
-            .split_whitespace()
-            .next()
-            .and_then(|c| c.rsplit('/').next())
-            .unwrap_or_default();
-        [class, initial_class]
+    /// Its file says that windows of this class are its own.
+    fn claims(&self, class: &str) -> bool {
+        [&self.window_class, &self.id]
             .iter()
-            .filter(|c| !c.is_empty())
-            .any(|c| {
-                [self.window_class.as_str(), &self.id, last, binary]
-                    .iter()
-                    .any(|own| c.eq_ignore_ascii_case(own))
+            .any(|own| class.eq_ignore_ascii_case(own))
+    }
+
+    /// Its windows might well have this class.
+    fn resembles(&self, class: &str) -> bool {
+        let binary = self.command.split_whitespace().next();
+        let binary = binary.and_then(|c| c.rsplit('/').next());
+        [self.id.rsplit('.').next(), binary]
+            .iter()
+            .flatten()
+            .any(|own| class.eq_ignore_ascii_case(own))
+    }
+}
+
+impl Apps {
+    /// Is a window of this class one of `app`'s? A likeness counts only when
+    /// no other app has a claim: several apps can share one runtime.
+    pub fn owns(&self, app: &App, class: &str, initial_class: &str) -> bool {
+        [class, initial_class]
+            .into_iter()
+            .filter(|class| !class.is_empty())
+            .any(|class| {
+                let rivals = || self.all.iter().filter(|a| a.id != app.id);
+                app.claims(class)
+                    || (app.resembles(class)
+                        && !rivals().any(|a| a.claims(class) || (!a.hidden && a.resembles(class))))
             })
+    }
+
+    /// Does another app have a claim on windows of this class?
+    pub fn belongs_to_another(&self, app: &App, class: &str) -> bool {
+        !class.is_empty() && self.all.iter().any(|a| a.id != app.id && a.claims(class))
     }
 }
 
@@ -398,7 +418,35 @@ mod tests {
             apps.of_window("texteditor", "").unwrap().name,
             "Text Editor"
         );
-        assert!(apps.app("firefox").unwrap().owns("Firefox", ""));
+        let firefox = apps.app("firefox").unwrap();
+        assert!(apps.owns(firefox, "Firefox", ""));
+        assert!(!apps.owns(firefox, "Google-chrome", ""));
         fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_shared_runtime_says_nothing_about_the_app() {
+        let app = |id: &str, window_class: &str, command: &str| App {
+            id: id.into(),
+            name: id.into(),
+            window_class: window_class.into(),
+            command: command.into(),
+            ..Default::default()
+        };
+        let apps = Apps {
+            all: vec![
+                app("notes", "", "/usr/bin/electron /opt/notes"),
+                app("chat", "", "electron /opt/chat"),
+                app("org.x.Paint", "", "paint %U"),
+                app("other", "paint", "other"),
+                app("solo", "", "solo-bin"),
+            ],
+            home: PathBuf::new(),
+        };
+        let owns = |i: usize, class: &str| apps.owns(&apps.all[i], class, "");
+        assert!(!owns(0, "electron") && !owns(1, "electron"));
+        assert!(owns(0, "notes"));
+        assert!(!owns(2, "paint"), "another app says this class is its own");
+        assert!(owns(4, "solo-bin"));
     }
 }

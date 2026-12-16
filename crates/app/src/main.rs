@@ -2,7 +2,7 @@ use std::fs::File;
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
-use freefall::ipc::{self, Call, Reply};
+use freefall::ipc::{self, Call, Delivery, Reply};
 use freefall::settings::Settings;
 use freefall::{brain, doctor, ui, worker};
 use freefall_core::protocol::Mode;
@@ -21,6 +21,8 @@ Freefall: ask for something and it works your apps.
   freefall doctor           check what works on this computer
       --try SPEC            also ask a model one real question";
 
+const NOT_RUNNING: &str = "Freefall is not running. Start it with: freefall";
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -31,7 +33,7 @@ fn main() -> ExitCode {
         ["stop"] => tell(Call::Stop),
         ["quit"] => tell(Call::Quit),
         ["ask", ref rest @ ..] => match parse_ask(rest) {
-            Ok(call) => tell(call),
+            Ok(call) => ask(call),
             Err(e) => fail(&e),
         },
         ["doctor"] => {
@@ -103,10 +105,17 @@ fn parse_ask(args: &[&str]) -> Result<Call, String> {
 
 /// Passes `call` to the running app.
 fn tell(call: Call) -> ExitCode {
+    match ipc::deliver(&call) {
+        Delivery::Done => ExitCode::SUCCESS,
+        Delivery::NotRunning => fail(NOT_RUNNING),
+        Delivery::NoAnswer => fail("Freefall is running but does not answer"),
+    }
+}
+
+fn ask(call: Call) -> ExitCode {
     let Some(replies) = ipc::call(&call) else {
-        return fail("Freefall is not running. Start it with: freefall");
+        return fail(NOT_RUNNING);
     };
-    let wants_answer = matches!(call, Call::Ask { .. });
     let mut last = String::new();
     for reply in replies {
         match reply {
@@ -126,11 +135,7 @@ fn tell(call: Call) -> ExitCode {
             }
         }
     }
-    if wants_answer {
-        fail("Freefall did not do it")
-    } else {
-        ExitCode::SUCCESS
-    }
+    fail("Freefall did not do it")
 }
 
 /// The lock of the running app, or None when one runs and got the call.
@@ -138,8 +143,10 @@ fn take_over(call: &Call) -> Result<Option<File>, String> {
     // One that is just starting or closing has no socket for a moment.
     let end = Instant::now() + Duration::from_secs(8);
     loop {
-        if ipc::call(call).is_some_and(|replies| replies.count() == 0) {
-            return Ok(None);
+        match ipc::deliver(call) {
+            Delivery::Done => return Ok(None),
+            Delivery::NoAnswer => return Err("Freefall is running but does not answer".into()),
+            Delivery::NotRunning => {}
         }
         if let Some(lock) = ipc::only_one()? {
             return Ok(Some(lock));

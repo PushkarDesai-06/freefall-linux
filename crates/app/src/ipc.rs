@@ -2,16 +2,19 @@
 //! over a socket only this user can open: one JSON line in, JSON lines back.
 
 use std::fs::{File, TryLockError};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
 
 use freefall_core::protocol::Mode;
 use serde::{Deserialize, Serialize};
+
+const PATIENCE: Duration = Duration::from_secs(6);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "kebab-case")]
@@ -48,6 +51,36 @@ pub fn call(call: &Call) -> Option<impl Iterator<Item = Reply> + use<>> {
     stream.write_all(line.as_bytes()).ok()?;
     let lines = BufReader::new(stream).lines().map_while(Result::ok);
     Some(lines.filter_map(|l| serde_json::from_str(&l).ok()))
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Delivery {
+    Done,
+    NotRunning,
+    /// It took the call but has not handled it.
+    NoAnswer,
+}
+
+/// Sends a call that has no answer, and waits until it was handled.
+pub fn deliver(call: &Call) -> Delivery {
+    let send = || {
+        let mut stream = UnixStream::connect(socket_path().ok()?).ok()?;
+        stream.set_read_timeout(Some(PATIENCE)).ok()?;
+        stream.set_write_timeout(Some(PATIENCE)).ok()?;
+        let line = serde_json::to_string(call).ok()? + "\n";
+        stream.write_all(line.as_bytes()).ok()?;
+        Some(stream)
+    };
+    let Some(mut stream) = send() else {
+        return Delivery::NotRunning;
+    };
+    let mut rest = Vec::new();
+    match stream.read_to_end(&mut rest) {
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            Delivery::NoAnswer
+        }
+        _ => Delivery::Done,
+    }
 }
 
 /// Where the answer to one call goes. The caller waits until it is dropped.

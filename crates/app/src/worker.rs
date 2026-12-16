@@ -189,6 +189,7 @@ impl Worker {
                     let quit = self.run(&task, &monitor, &inbox);
                     drop(monitor);
                     if let Ok(desktop) = self.desktop() {
+                        desktop.release_all();
                         desktop.drive(None);
                     }
                     if std::mem::take(&mut self.trouble) {
@@ -283,7 +284,15 @@ impl Worker {
     }
 
     fn fail(&mut self, error: String) {
-        let stopped = self.abort.reason().is_some() || error.starts_with(INTERRUPTED);
+        let stopped = match self.abort.reason() {
+            Some(reason) => reason != StopReason::BrainLost,
+            None => error.starts_with(INTERRUPTED),
+        };
+        let error = if !stopped && error.starts_with(INTERRUPTED) {
+            "the brain stopped unexpectedly, try again".into()
+        } else {
+            error
+        };
         let summary = if stopped {
             "Stopped".to_string()
         } else {
@@ -307,6 +316,7 @@ impl Worker {
             );
         }
         self.use_brain(&task.model)?;
+        self.abort.check()?;
         let display = self.display()?;
         let scope = self.scope(task.only_app.as_ref(), display)?;
         let cfg = Config {

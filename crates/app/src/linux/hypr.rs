@@ -6,7 +6,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use freefall_core::desktop::{Process, Rect, WindowId};
+use freefall_core::desktop::{Process, Rect, Spot, WindowId};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -111,12 +111,24 @@ pub struct Bind {
 
 #[derive(Deserialize)]
 struct Layer {
+    address: String,
     x: f64,
     y: f64,
     w: f64,
     h: f64,
     namespace: String,
     pid: i64,
+}
+
+impl Layer {
+    fn rect(&self) -> Rect {
+        Rect {
+            x: self.x,
+            y: self.y,
+            w: self.w,
+            h: self.h,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -293,13 +305,59 @@ impl Hypr {
         all.into_values()
             .flat_map(|l| l.levels.into_values().flatten())
             .filter(|l| l.namespace == namespace && l.pid == me)
-            .map(|l| Rect {
-                x: l.x,
-                y: l.y,
-                w: l.w,
-                h: l.h,
-            })
+            .map(|l| l.rect())
             .collect()
+    }
+
+    /// What a click here reaches. Freefall's own drawings let clicks through.
+    pub fn spot(&self, x: f64, y: f64, panel: &str) -> Spot {
+        let monitors = self.monitors().unwrap_or_default();
+        let clients = self.clients(&monitors).unwrap_or_default();
+        let window = clients
+            .iter()
+            .find(|(c, visible)| *visible && c.rect().contains(x, y))
+            .map(|(c, _)| c);
+        let fullscreen = window.is_some_and(|c| c.fullscreen > 1);
+        let me = std::process::id() as i64;
+        let all: std::collections::HashMap<String, Layers> =
+            self.json("layers").unwrap_or_default();
+        let mut found: Vec<(u64, bool)> = all
+            .into_values()
+            .flat_map(|l| l.levels)
+            // Two levels are below the windows, and a full screen window is
+            // above all but the last one.
+            .filter(|(level, _)| level == "3" || (level == "2" && !fullscreen))
+            .flat_map(|(_, layers)| layers)
+            .filter(|l| l.pid != me || l.namespace == panel)
+            .filter(|l| l.rect().contains(x, y))
+            .filter_map(|l| {
+                let address = u64::from_str_radix(l.address.strip_prefix("0x")?, 16).ok()?;
+                let whole_screen = monitors.iter().any(|m| {
+                    let (a, b) = (m.rect(), l.rect());
+                    (a.w - b.w).abs() < 2.0 && (a.h - b.h).abs() < 2.0
+                });
+                Some((address, whole_screen))
+            })
+            .collect();
+        found.sort_unstable();
+        Spot {
+            window: window.and_then(|c| {
+                let owner = process::of(u32::try_from(c.pid).ok()?)?;
+                Some((c.id()?, owner))
+            }),
+            covered: found.iter().any(|(_, whole_screen)| !whole_screen),
+            layers: found.into_iter().map(|(address, _)| address).collect(),
+        }
+    }
+
+    /// Does this window still belong to that program? Addresses are reused.
+    pub fn owns(&self, window: WindowId, process: Process) -> bool {
+        let clients: Vec<Client> = self.json("clients").unwrap_or_default();
+        clients
+            .iter()
+            .find(|c| c.id() == Some(window))
+            .and_then(|c| process::of(u32::try_from(c.pid).ok()?))
+            == Some(process)
     }
 
     pub fn focus(&self, window: WindowId) -> Result<(), String> {

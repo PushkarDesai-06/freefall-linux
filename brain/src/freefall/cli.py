@@ -9,7 +9,7 @@ import sys
 from typing import Any
 
 from . import __version__
-from .config import Config, ConfigError, load_config, split_spec
+from .config import DEFAULT_BASE_URLS, Config, ConfigError, load_config, split_spec
 from .redact import redact
 
 
@@ -114,6 +114,15 @@ def cmd_doctor(args, cfg: Config) -> int:
     return 0 if ok else 1
 
 
+def cmd_recipient(args, cfg: Config) -> int:
+    """Where pictures go with this provider, for the app to ask the user."""
+    vendor = split_spec(cfg.provider)[0]
+    vendor = {"claude": "anthropic", "google": "gemini", "openai-responses": "openai"}.get(vendor, vendor)
+    url = cfg.base_url(vendor)
+    print(json.dumps({"url": url, "usual": url == DEFAULT_BASE_URLS.get(vendor)}))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--config", help="config file (default ~/.config/freefall/config.toml)")
@@ -129,10 +138,11 @@ def main(argv: list[str] | None = None) -> int:
     d = sub.add_parser("doctor", parents=[common], help="check the Codex and Claude Code sign-ins")
     d.add_argument("--json", action="store_true")
     d.add_argument("--try", dest="try_model", metavar="SPEC", help="also run one real turn on a drawn picture")
+    sub.add_parser("recipient", parents=[common], help="print where --provider sends pictures")
     args = p.parse_args(argv)
     try:
         cfg = load_config(args.config, {"provider": args.provider, "decider": args.decider})
-        return {"serve": cmd_serve, "doctor": cmd_doctor}[args.cmd](args, cfg)
+        return {"serve": cmd_serve, "doctor": cmd_doctor, "recipient": cmd_recipient}[args.cmd](args, cfg)
     except (ConfigError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 2

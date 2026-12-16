@@ -153,6 +153,17 @@ def test_scroll_runs_fast_and_without_a_model(no_model):
     assert statistics.median(took) < 50
 
 
+def test_a_first_command_that_fails_still_ends(no_model):
+    async def run():
+        async with client("guide") as (ws, s):
+            await send(ws, "input.text.append", text="scroll down")
+            await until(ws, "error", code="instant")
+            await until(ws, "computer.label.updated", label="Listening")
+            await asyncio.wait_for(s.job, 1)
+
+    asyncio.run(run())
+
+
 def test_instant_commands_pass_the_gate_and_repeat(no_model):
     async def run():
         async with client("background") as (ws, s):

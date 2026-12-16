@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
+    /// The brain is gone, so nobody is in charge of what is still running.
+    BrainLost,
     /// The user touched the mouse or keyboard while Drive mode was acting.
     UserInput,
     /// Esc twice, or the Stop button.
@@ -21,8 +23,9 @@ pub const INTERRUPTED: &str = "interrupted";
 impl Abort {
     pub fn trip(&self, reason: StopReason) {
         let value = match reason {
-            StopReason::UserInput => 1,
-            StopReason::Escape => 2,
+            StopReason::BrainLost => 1,
+            StopReason::UserInput => 2,
+            StopReason::Escape => 3,
         };
         self.0.fetch_max(value, Ordering::SeqCst);
     }
@@ -30,7 +33,8 @@ impl Abort {
     pub fn reason(&self) -> Option<StopReason> {
         match self.0.load(Ordering::SeqCst) {
             0 => None,
-            1 => Some(StopReason::UserInput),
+            1 => Some(StopReason::BrainLost),
+            2 => Some(StopReason::UserInput),
             _ => Some(StopReason::Escape),
         }
     }

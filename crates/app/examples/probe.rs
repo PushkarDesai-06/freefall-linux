@@ -104,7 +104,7 @@ fn main() -> Result<(), String> {
             for line in lines {
                 println!(
                     "{line}: {:?} held {:?}",
-                    d.post(&plan(&parse(line)?, &map)?, None),
+                    d.post(&plan(&parse(line)?, &map)?, &Guard::default()),
                     d.held()
                 );
             }

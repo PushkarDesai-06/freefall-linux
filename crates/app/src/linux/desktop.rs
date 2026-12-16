@@ -17,7 +17,7 @@ use super::keys::{self, Layout};
 use super::monitor::Hands;
 use super::picture::{Picture, compose, sent_size};
 use super::process;
-use super::wayland::Wayland;
+use super::wayland::{Checks, Wayland};
 
 pub const PANEL_NAMESPACE: &str = "freefall-panel";
 const PANEL_COVER: [u8; 3] = [0x2a, 0x2d, 0x36];
@@ -34,7 +34,7 @@ pub struct Linux {
     layout: Option<(String, u32, Layout)>,
     /// The field last put to use, for apps that only call a field focused
     /// while their window is.
-    field: Option<(WindowId, Handle)>,
+    field: Option<(WindowId, Element)>,
     /// Set while the agent may use the mouse and keyboard.
     hands: Option<Hands>,
     last_heard: Instant,
@@ -144,6 +144,9 @@ impl Linux {
 
     fn send(&mut self, window: &Window, strokes: &[(u32, String)]) -> Result<&'static str, String> {
         for batch in strokes.chunks(KEYS_AT_ONCE) {
+            if !self.hypr.owns(window.id, window.process) {
+                return Err("stale_target: that window is gone".into());
+            }
             self.abort.check()?;
             self.hypr
                 .send_keys(window.id, batch)
@@ -158,7 +161,7 @@ impl Linux {
     /// Waits for a window `wanted` recognises. Other windows may well open in
     /// the meantime; they are none of this task's business.
     fn new_window(
-        &mut self,
+        &self,
         before: &[Window],
         wanted: impl Fn(&Client) -> bool,
     ) -> Result<Option<WindowId>, String> {
@@ -175,14 +178,15 @@ impl Linux {
     }
 }
 
-/// Is this a window of `app`, by its class or by how it was started?
-fn opened_by(app: &App, client: &Client) -> bool {
+/// Is this a window of `app`, by its class or by how it was started? What a
+/// program starts inherits the note about how it was started itself.
+fn opened_by(apps: &Apps, app: &App, client: &Client) -> bool {
     let started_from = || {
         let file = process::desktop_file(u32::try_from(client.pid).ok()?)?;
         let name = Path::new(&file).file_stem()?.to_str()?.to_string();
-        Some(name == app.id)
+        Some(name == app.id && !apps.belongs_to_another(app, &client.class))
     };
-    app.owns(&client.class, &client.initial_class) || started_from().unwrap_or(false)
+    apps.owns(app, &client.class, &client.initial_class) || started_from().unwrap_or(false)
 }
 
 /// The app this desktop opens folders with.
@@ -231,6 +235,19 @@ impl Desktop for Linux {
             Some(hands) => hands.agent(),
             None => {}
         }
+    }
+
+    fn wait_for_turn(&mut self) -> Result<(), String> {
+        let hands = self
+            .hands
+            .as_ref()
+            .ok_or("input_failed: not in Drive mode")?;
+        let wait = hands.wait().ok_or("input_failed: it is the user's turn")?;
+        self.abort.sleep(wait)
+    }
+
+    fn spot(&mut self, x: f64, y: f64) -> Spot {
+        self.hypr.spot(x, y, PANEL_NAMESPACE)
     }
 
     fn windows(&mut self) -> Vec<Window> {
@@ -296,11 +313,20 @@ impl Desktop for Linux {
         }
         let mut parts = Vec::new();
         for window in windows {
+            // Its address may belong to another app's window by now.
+            let owned = |desktop: &Linux| desktop.hypr.owns(window.id, window.process);
+            if !owned(self) {
+                continue;
+            }
             match self.wayland.capture_window(window.id.0) {
-                Ok(picture) => parts.push((window.rect, picture)),
+                Ok(picture) if owned(self) => parts.push((window.rect, picture)),
+                Ok(_) => {}
                 Err(_) if windows.len() > 1 && !self.still_there(window.id) => {}
                 Err(e) => return Err(e),
             }
+        }
+        if parts.is_empty() {
+            return Err("that window is gone".into());
         }
         compose(&parts, region).into_frame()
     }
@@ -327,7 +353,7 @@ impl Desktop for Linux {
         match action {
             ElementAction::Focus => {
                 let focused = self.access()?.focus(&element.handle);
-                self.field = focused.then(|| (window.id, element.handle.clone()));
+                self.field = focused.then(|| (window.id, element.clone()));
                 if focused {
                     Ok("ax-focus")
                 } else {
@@ -335,6 +361,7 @@ impl Desktop for Linux {
                 }
             }
             ElementAction::Press => {
+                self.field = None;
                 if self.access()?.press(&element.handle) {
                     return Ok("ax-press");
                 }
@@ -354,7 +381,7 @@ impl Desktop for Linux {
             }
             ElementAction::Insert(text) => {
                 let focused = self.access()?.focus(&element.handle);
-                self.field = focused.then(|| (window.id, element.handle.clone()));
+                self.field = focused.then(|| (window.id, element.clone()));
                 self.abort.check()?;
                 if !text.contains('\n') && self.access()?.insert(&element.handle, text) {
                     return Ok("ax-insert");
@@ -409,39 +436,50 @@ impl Desktop for Linux {
         // Characters this keyboard layout does not have.
         let last = self.field.clone().filter(|(id, _)| *id == window.id);
         let access = self.access()?;
-        let last = last.map(|(_, handle)| handle).filter(|handle| {
-            let now = access.reread(window, handle).ok().flatten();
-            now.is_some_and(|e| matches!(e.role, "field" | "combobox"))
+        let last = last.map(|(_, field)| field).filter(|field| {
+            let now = access.reread(window, &field.handle).ok().flatten();
+            now.is_some_and(|e| {
+                matches!(e.role, "field" | "combobox")
+                    && (e.role, &e.name, &e.description)
+                        == (field.role, &field.name, &field.description)
+            })
         });
+        let last = last.map(|field| field.handle);
         match access.focused_field(window).or(last) {
             Some(field) if access.insert(&field, text) => Ok("ax-insert"),
             _ => Err("not_editable: this keyboard layout cannot type that text".into()),
         }
     }
 
-    fn post(
-        &mut self,
-        events: &[InputEvent],
-        typing_in: Option<Process>,
-    ) -> Result<&'static str, String> {
-        let hands = self
-            .hands
-            .clone()
-            .ok_or("input_failed: not in Drive mode")?;
-        let wait = hands.wait().ok_or("input_failed: it is the user's turn")?;
-        self.abort.sleep(wait)?;
+    fn post(&mut self, events: &[InputEvent], guard: &Guard) -> Result<&'static str, String> {
+        self.wait_for_turn()?;
+        self.field = None;
         let places = self.places();
         let hypr = &self.hypr;
-        let may_type = || match typing_in {
+        let may_type = || match guard.typing_in {
             Some(app) if hypr.active_process() != Some(app) => {
                 Err("off_target_window: another app took the keyboard".to_string())
             }
             _ => Ok(()),
         };
-        let posted = self.wayland.post(events, &places, &self.abort, &may_type);
+        let may_press = || match &guard.aimed_at {
+            Some((x, y, spot)) if hypr.spot(*x, *y, PANEL_NAMESPACE) != *spot => {
+                Err("stale_target: something else is there now".to_string())
+            }
+            _ => Ok(()),
+        };
+        let checks = Checks {
+            may_type: &may_type,
+            may_press: &may_press,
+        };
+        let posted = self.wayland.post(events, &places, &self.abort, &checks);
         posted.map(|_| "virtual-input").map_err(|e| {
-            self.wayland.release_all();
-            let known = [INTERRUPTED, "input_failed", "off_target_window"];
+            let known = [
+                INTERRUPTED,
+                "input_failed",
+                "off_target_window",
+                "stale_target",
+            ];
             if known.iter().any(|k| e.starts_with(k)) {
                 e
             } else {
@@ -459,6 +497,10 @@ impl Desktop for Linux {
     }
 
     fn focus(&mut self, window: &Window) -> Result<(), String> {
+        self.abort.check()?;
+        if !self.hypr.owns(window.id, window.process) {
+            return Err("stale_target: that window is gone".into());
+        }
         self.hypr.focus(window.id)?;
         let end = Instant::now() + Duration::from_millis(800);
         while self.hypr.active() != Some(window.id) {
@@ -477,7 +519,8 @@ impl Desktop for Linux {
         let window = match &target {
             Target::App(app) => {
                 // `clients` is topmost first.
-                let owned = |(c, _): &&(Client, bool)| app.owns(&c.class, &c.initial_class);
+                let owned =
+                    |(c, _): &&(Client, bool)| self.apps.owns(app, &c.class, &c.initial_class);
                 let on_screen = clients.iter().filter(owned).find(|(_, visible)| *visible);
                 let running = on_screen
                     .or_else(|| clients.iter().find(owned))
@@ -489,7 +532,7 @@ impl Desktop for Linux {
                         self.hypr
                             .launch(&command, focus)
                             .map_err(|e| format!("input_failed: {e}"))?;
-                        self.new_window(&before, |c| opened_by(app, c))?
+                        self.new_window(&before, |c| opened_by(&self.apps, app, c))?
                     }
                 }
             }
@@ -501,7 +544,7 @@ impl Desktop for Linux {
                 self.hypr
                     .launch(&command, focus)
                     .map_err(|e| format!("input_failed: {e}"))?;
-                self.new_window(&before, |c| opened_by(&viewer, c))?
+                self.new_window(&before, |c| opened_by(&self.apps, &viewer, c))?
             }
         };
         let id = window.ok_or("open_not_found: it did not open a window")?;
