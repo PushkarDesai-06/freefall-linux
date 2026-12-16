@@ -834,3 +834,77 @@ fn the_end_of_a_task_reaches_the_user() {
         "nothing is captured while idle"
     );
 }
+
+#[test]
+fn keys_never_go_on_in_the_users_own_window() {
+    let mut t = Test::started(Mode::Background, screen());
+    t.state.borrow_mut().windows.remove(0);
+    t.state.borrow_mut().active = Some(WindowId(2));
+    assert_eq!(t.line("type \"hello\""), err("stale_target"));
+    assert_eq!(t.line("press ctrl+w"), err("stale_target"));
+    assert!(t.log().is_empty());
+    assert_eq!(t.line("open \"mail\""), Ok("launch".into()));
+    assert_eq!(t.line("type \"hello\""), Ok("window-keys".into()));
+}
+
+#[test]
+fn a_dialog_of_the_same_app_on_top_gets_no_click() {
+    for scope in [screen(), notes_only()] {
+        let mut t = Test::started(Mode::Drive, scope);
+        let dialog = window(9, 10, "Notes", RECT);
+        t.state.borrow_mut().windows.insert(0, dialog);
+        assert_eq!(t.line("click 150 120 left"), err("stale_target"));
+        assert!(t.log().is_empty());
+    }
+}
+
+#[test]
+fn a_drag_is_called_off_where_it_began() {
+    let mut t = Test::started(Mode::Drive, screen());
+    for end in ["stop", "question"] {
+        assert_eq!(t.line("hold mouse left"), Ok("virtual-input".into()));
+        assert_eq!(t.line("move 900 700"), Ok("virtual-input".into()));
+        match end {
+            "stop" => t.session.stop(StopReason::UserInput).unwrap(),
+            _ => {
+                t.send_line("click 250 120 left", None);
+                assert_eq!(t.result(), None);
+            }
+        }
+        assert_eq!(t.log().last().unwrap(), "back to where it began");
+        t = Test::started(Mode::Drive, screen());
+    }
+    assert_eq!(t.line("hold mouse left"), Ok("virtual-input".into()));
+    assert_eq!(t.line("release all"), Ok("virtual-input".into()));
+    assert_eq!(t.log().last().unwrap(), "left button up");
+}
+
+#[test]
+fn a_numbered_button_is_named_with_its_hint() {
+    let mut t = Test::new(Mode::Background, notes_only());
+    t.state.borrow_mut().elements[0].name = "Continue".into();
+    t.state.borrow_mut().elements[0].description = "Delete the draft".into();
+    t.session.ask("do it").unwrap();
+    t.session.step(MS).unwrap();
+    let sent = t.sent();
+    let (_, table) = sent.iter().find(|(k, _)| k == "ax.elements").unwrap();
+    let id = table["table"].as_str().unwrap().to_string();
+    let ask = json!({"confirm_id": "k", "cmd_id": "c1", "summary": "press #1 (button \"Continue\")",
+        "countdown_s": 60, "element": {"table": id, "n": 1}});
+    t.emit("confirm.request", ask);
+    t.pump();
+    let asked = "press “Continue” (Delete the draft)";
+    assert!(matches!(t.seen.last(), Some(Update::Ask { question, .. }) if question == asked));
+    t.session.answer("k", true).unwrap();
+    assert_eq!(t.line_on("press #1", Some((&id, 1))), Ok("ax-press".into()));
+}
+
+#[test]
+fn an_unknown_pointer_is_not_the_corner() {
+    let mut t = Test::new(Mode::Drive, screen());
+    t.state.borrow_mut().lost_pointer = true;
+    t.session.ask("click").unwrap();
+    let sent = t.sent();
+    let (_, state) = sent.iter().find(|(k, _)| k == "client.state").unwrap();
+    assert_eq!(state["pointer"], Value::Null);
+}

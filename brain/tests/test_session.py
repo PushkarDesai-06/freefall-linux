@@ -191,8 +191,9 @@ def test_scripted_models_never_act_on_the_whole_desktop():
 def test_the_demo_never_acts_not_even_in_one_app():
     async def run():
         async with client("background", config=Config(provider="fake:demo"), target_app="Notes") as (ws, s):
-            await send(ws, "input.text.append", text="show me")
-            assert (await until(ws, "error"))["code"] == "dry_run_only"
+            for text in ("show me", "type hello", "scroll down"):
+                await send(ws, "input.text.append", text=text)
+                assert (await until(ws, "error"))["code"] == "dry_run_only"
 
     asyncio.run(run())
 

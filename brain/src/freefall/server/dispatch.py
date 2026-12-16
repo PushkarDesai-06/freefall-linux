@@ -92,6 +92,9 @@ class WireGate(SafetyGate):
     async def ask(self, cmd, verdict):
         s = self.s
         key = uuid.uuid4().hex
+        about = {}
+        if cmd.verb in ELEMENT_REF_VERBS and cmd.args.get("table") is not None:
+            about["element"] = dict(table=cmd.args["table"], n=cmd.args["el"])
         await s.label("Waiting for you")
         approved = await s.request(
             key,
@@ -101,6 +104,7 @@ class WireGate(SafetyGate):
             cmd_id=s.cmd_id,
             summary=describe_command(cmd) + (f" (held: {', '.join(sorted(self.held))})" if self.held else ""),
             countdown_s=CONFIRM_TIMEOUT_S,
+            **about,
         )
         await s.label("Working")
         return approved is True

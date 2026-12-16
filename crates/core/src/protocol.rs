@@ -175,7 +175,8 @@ pub struct Point {
 pub struct ClientState {
     pub held: Vec<String>,
     pub frontmost_app: Option<String>,
-    pub pointer: Point,
+    /// None: not known right now.
+    pub pointer: Option<Point>,
     pub drive_consent: bool,
 }
 
@@ -287,6 +288,9 @@ pub struct ConfirmRequest {
     pub cmd_id: Option<String>,
     pub summary: String,
     pub countdown_s: f64,
+    /// The numbered element it is about.
+    #[serde(default)]
+    pub element: Option<ElementRef>,
 }
 
 #[derive(Deserialize, Debug, Clone, PartialEq)]

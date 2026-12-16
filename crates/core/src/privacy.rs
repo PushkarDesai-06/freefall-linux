@@ -215,6 +215,7 @@ mod tests {
             },
             size: [400, 200],
             windows: None,
+            on_screen: vec![],
         };
         let (rows, truncated) = number_elements(&elements, &map);
         let names: Vec<_> = rows

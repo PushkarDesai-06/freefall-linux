@@ -30,32 +30,52 @@ const HAND_OFF: Duration = Duration::from_millis(700);
 /// Whose mouse and keyboard it is. The watcher and the desktop share this, so
 /// the agent never acts while the watcher would overlook the user.
 #[derive(Clone, Default)]
-pub struct Hands(Arc<Mutex<Option<Instant>>>);
+pub struct Hands(Arc<Mutex<Turn>>);
+
+#[derive(Clone, Copy, Default)]
+enum Turn {
+    #[default]
+    User,
+    /// The agent is getting ready. Keys and clicks say that the user went on.
+    Soon,
+    /// The agent's, from this moment on.
+    Agent(Instant),
+}
 
 impl Hands {
     /// The agent drives once the user's hand had time to leave.
     pub fn agent(&self) {
-        *self.settled() = Some(Instant::now() + HAND_OFF);
+        *self.turn() = Turn::Agent(Instant::now() + HAND_OFF);
+    }
+
+    pub fn soon(&self) {
+        *self.turn() = Turn::Soon;
     }
 
     pub fn user(&self) {
-        *self.settled() = None;
+        *self.turn() = Turn::User;
     }
 
-    fn settled(&self) -> MutexGuard<'_, Option<Instant>> {
+    fn turn(&self) -> MutexGuard<'_, Turn> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// How long until the agent may act. None: not at all for now.
     pub fn wait(&self) -> Option<Duration> {
-        self.settled()
-            .map(|at| at.saturating_duration_since(Instant::now()))
+        match *self.turn() {
+            Turn::Agent(at) => Some(at.saturating_duration_since(Instant::now())),
+            Turn::User | Turn::Soon => None,
+        }
     }
 
     /// Does this event count as taking over?
     fn watched(&self, event: UserEvent) -> bool {
         let drifting = matches!(event, UserEvent::Move | UserEvent::Scroll);
-        self.wait().is_some_and(|w| w.is_zero() || !drifting)
+        match *self.turn() {
+            Turn::User => false,
+            Turn::Soon => !drifting,
+            Turn::Agent(at) => !drifting || Instant::now() >= at,
+        }
     }
 }
 
@@ -245,6 +265,9 @@ mod tests {
     fn a_hand_leaving_the_mouse_is_no_takeover() {
         let hands = Hands::default();
         assert!(hands.wait().is_none() && !hands.watched(UserEvent::Key));
+        hands.soon();
+        assert!(hands.wait().is_none() && !hands.watched(UserEvent::Move));
+        assert!(hands.watched(UserEvent::Key));
         hands.agent();
         assert!(!hands.watched(UserEvent::Move) && !hands.watched(UserEvent::Scroll));
         assert!(hands.watched(UserEvent::Key) && hands.watched(UserEvent::Button));

@@ -297,6 +297,8 @@ class Session:
         if not isinstance(text, str) or not text.strip() or len(text) > MAX_TASK_CHARS:
             raise ValueError("empty or oversized task")
         self.validate_mode(self.mode)
+        if self.mode not in ("dry-run", "guide") and split_spec(self.cfg.provider) == ("fake", "demo"):
+            raise DryRunOnly()  # also for instant commands
         # Instant commands ("scroll down", "next tab", ...) run without a
         # model. A task started again from the list is always planned.
         intent = instant.match(text, last_scroll=self.last_scroll, now=self.clock.now()) if key is None else None

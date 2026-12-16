@@ -89,6 +89,7 @@ pub struct Wayland {
     pointer: HashMap<String, ZwlrVirtualPointerV1>,
     keyboard: Option<VirtualKeyboard>,
     last_monitor: Option<String>,
+    monitors: Vec<(String, Rect)>,
     /// Where it was sent last, and where a button went down last.
     pointer_at: Option<(f64, f64)>,
     pressed_at: Option<(f64, f64)>,
@@ -169,6 +170,8 @@ pub struct Checks<'a> {
     /// Also before each turn of the wheel.
     pub may_press: &'a dyn Fn() -> Result<(), String>,
     pub may_let_go: &'a dyn Fn() -> Result<(), String>,
+    /// Where the pointer is when a button goes down.
+    pub aimed_at: Option<(f64, f64)>,
 }
 
 impl Wayland {
@@ -210,6 +213,7 @@ impl Wayland {
             pointer: HashMap::new(),
             keyboard: None,
             last_monitor: None,
+            monitors: Vec::new(),
             pointer_at: None,
             pressed_at: None,
             started: Instant::now(),
@@ -372,6 +376,7 @@ impl Wayland {
         abort: &Abort,
         checks: &Checks,
     ) -> Result<(), String> {
+        self.monitors = monitors.to_vec();
         for event in events {
             abort.check()?;
             match event {
@@ -379,12 +384,14 @@ impl Wayland {
                 InputEvent::ButtonDown(b) => {
                     (checks.may_press)()?;
                     abort.check()?;
-                    self.pressed_at = self.pointer_at;
+                    if self.held_buttons.is_empty() {
+                        self.pressed_at = checks.aimed_at.or(self.pointer_at);
+                    }
                     self.button(*b, true)?;
                 }
                 InputEvent::ButtonUp(b) => {
                     if let Err(e) = (checks.may_let_go)() {
-                        self.take_back(monitors)?;
+                        self.take_back()?;
                         return Err(e);
                     }
                     self.button(*b, false)?;
@@ -481,11 +488,11 @@ impl Wayland {
 
     /// A drag that may not end here goes back to where it began, so that
     /// letting go there drops nothing on anybody.
-    fn take_back(&mut self, monitors: &[(String, Rect)]) -> Result<(), String> {
+    fn take_back(&mut self) -> Result<(), String> {
         let Some((x, y)) = self.pressed_at else {
             return Ok(());
         };
-        self.move_to(x, y, monitors)?;
+        self.move_to(x, y, &self.monitors.clone())?;
         self.pump()?;
         std::thread::sleep(Duration::from_millis(30));
         Ok(())
@@ -627,6 +634,10 @@ impl Wayland {
             }
         }
         self.set_modifiers(0);
+        // Also after the user moved the pointer somewhere else.
+        if !self.held_buttons.is_empty() {
+            self.take_back().ok();
+        }
         for button in self.held_buttons.clone() {
             self.button(button, false).ok();
         }

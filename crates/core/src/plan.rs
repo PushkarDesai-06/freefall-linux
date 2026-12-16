@@ -15,6 +15,8 @@ pub struct Mapping {
     /// Set when the frame was built from windows instead of the screen: their
     /// places at that moment, topmost first.
     pub windows: Option<Vec<(WindowId, Rect)>>,
+    /// Otherwise the windows that were showing, topmost first.
+    pub on_screen: Vec<(WindowId, Rect)>,
 }
 
 impl Mapping {
@@ -28,6 +30,12 @@ impl Mapping {
             r.x + (x as f64 + 0.5) * r.w / w as f64,
             r.y + (y as f64 + 0.5) * r.h / h as f64,
         ))
+    }
+
+    /// The window the picture shows at this place on the desktop.
+    pub fn window_at(&self, x: f64, y: f64) -> Option<(WindowId, Rect)> {
+        let shown = self.windows.as_ref().unwrap_or(&self.on_screen);
+        shown.iter().find(|(_, r)| r.contains(x, y)).copied()
     }
 
     pub fn length(&self, pixels: i64) -> f64 {
@@ -157,6 +165,7 @@ mod tests {
             },
             size: [1280, 800],
             windows: None,
+            on_screen: vec![],
         }
     }
 

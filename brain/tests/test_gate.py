@@ -114,3 +114,24 @@ def test_held_keys_are_part_of_the_shortcut():
     assert gate.rule_check(press) is None
     gate.held = {"shift"}
     assert gate.rule_check(press).action == "confirm"
+
+
+def test_a_hold_written_just_before_counts():
+    async def run():
+        gate = SafetyGate()
+        hold, press = parse_line("hold shift"), parse_line("press del")
+        first, second = await asyncio.gather(gate.assess(hold), gate.assess(press))
+        assert second.action == "confirm"
+        await gate.finalize(hold, first)
+        assert gate.held == {"shift"} and not gate.planned
+
+    asyncio.run(run())
+
+
+def test_del_is_the_delete_key():
+    async def run():
+        gate = SafetyGate()
+        plain, short = [await gate.assess(parse_line(f"press {key}")) for key in ("delete", "del")]
+        assert plain.risk == short.risk
+
+    asyncio.run(run())

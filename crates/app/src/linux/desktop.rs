@@ -10,7 +10,7 @@ use freefall_core::desktop::*;
 use freefall_core::plan::InputEvent;
 use freefall_core::protocol::DisplayInfo;
 
-use super::access::{Access, Awake};
+use super::access::{Access, Awake, Inserted};
 use super::apps::{App, Apps, Target};
 use super::hypr::{Bind, Client, Hypr, Monitor};
 use super::keys::{self, Layout};
@@ -25,6 +25,10 @@ const OPEN_LIMIT: Duration = Duration::from_secs(10);
 const KEYS_AT_ONCE: usize = 10;
 /// The compositor reports whole points.
 const POINTER_SLACK: f64 = 2.0;
+const UNSURE: &str = "input_failed: the app did not say whether it took the text; look first";
+const UNTYPABLE: &str = "not_editable: this keyboard layout cannot type that text";
+/// For a file manager to open a window before one it has is looked at.
+const OWN_WINDOW: Duration = Duration::from_millis(1200);
 
 pub struct Linux {
     hypr: Hypr,
@@ -167,13 +171,19 @@ impl Linux {
         &self,
         before: &[Window],
         wanted: impl Fn(&Client) -> bool,
+        reused: impl Fn(&Client) -> bool,
     ) -> Result<Option<WindowId>, String> {
-        let end = Instant::now() + OPEN_LIMIT;
-        while Instant::now() < end {
+        let began = Instant::now();
+        while began.elapsed() < OPEN_LIMIT {
             self.abort.sleep(Duration::from_millis(60))?;
             let clients = self.hypr.clients(&self.monitors()).unwrap_or_default();
             let fresh = |c: &Client| c.id().is_some_and(|id| before.iter().all(|w| w.id != id));
             if let Some((client, _)) = clients.iter().find(|(c, _)| fresh(c) && wanted(c)) {
+                return Ok(client.id());
+            }
+            if began.elapsed() > OWN_WINDOW
+                && let Some((client, _)) = clients.iter().find(|(c, _)| reused(c))
+            {
                 return Ok(client.id());
             }
         }
@@ -383,13 +393,19 @@ impl Desktop for Linux {
                 self.press_in(window, &[key.to_string()], 1)
             }
             ElementAction::Insert(text) => {
+                // Taking the focus can select everything, which nobody asked for.
+                let selected = self.access()?.selection(&element.handle);
                 let focused = self.access()?.focus(&element.handle);
                 self.field = focused.then(|| (window.id, element.clone()));
                 self.abort.check()?;
                 // In a field of one line, Enter means something of its own.
                 let whole = !text.contains('\n') || self.access()?.takes_lines(&element.handle);
-                if whole && self.access()?.insert(&element.handle, text) {
-                    return Ok("ax-insert");
+                if whole {
+                    match self.access()?.insert(&element.handle, text, selected) {
+                        Inserted::Done => return Ok("ax-insert"),
+                        Inserted::Unknown => return Err(UNSURE.into()),
+                        Inserted::Refused => {}
+                    }
                 }
                 self.abort.check()?;
                 if !focused {
@@ -454,9 +470,14 @@ impl Desktop for Linux {
             })
         });
         let last = last.map(|field| field.handle);
-        match access.focused_field(window).or(last) {
-            Some(field) if access.insert(&field, text) => Ok("ax-insert"),
-            _ => Err("not_editable: this keyboard layout cannot type that text".into()),
+        let Some(field) = access.focused_field(window).or(last) else {
+            return Err(UNTYPABLE.into());
+        };
+        let selected = access.selection(&field);
+        match access.insert(&field, text, selected) {
+            Inserted::Done => Ok("ax-insert"),
+            Inserted::Unknown => Err(UNSURE.into()),
+            Inserted::Refused => Err(UNTYPABLE.into()),
         }
     }
 
@@ -495,6 +516,7 @@ impl Desktop for Linux {
             may_type: &may_type,
             may_press: &may_press,
             may_let_go: &may_let_go,
+            aimed_at: guard.aimed_at.as_ref().map(|(x, y, _)| (*x, *y)),
         };
         let posted = self.wayland.post(events, &places, &self.abort, &checks);
         posted.map(|_| "virtual-input").map_err(|e| {
@@ -558,7 +580,7 @@ impl Desktop for Linux {
                         self.hypr
                             .launch(&command, focus)
                             .map_err(|e| format!("input_failed: {e}"))?;
-                        self.new_window(&before, |c| opened_by(&self.apps, app, c))?
+                        self.new_window(&before, |c| opened_by(&self.apps, app, c), |_| false)?
                     }
                 }
             }
@@ -571,7 +593,18 @@ impl Desktop for Linux {
                 self.hypr
                     .launch(&command, focus)
                     .map_err(|e| format!("input_failed: {e}"))?;
-                self.new_window(&before, |c| opened_by(&self.apps, &viewer, c))?
+                let folder = path.file_name().unwrap_or_default().to_string_lossy();
+                let named = |c: &Client| c.title.to_lowercase().contains(&folder.to_lowercase());
+                // The app set up for folders may only start the one that shows
+                // them, as Kitty's does.
+                let shows = |c: &Client| opened_by(&self.apps, &viewer, c) || named(c);
+                // A window it had already, now with this folder in it.
+                let turned_to_it = |c: &Client| {
+                    let then = before.iter().find(|w| Some(w.id) == c.id());
+                    opened_by(&self.apps, &viewer, c)
+                        && (named(c) || then.is_some_and(|w| w.title != c.title))
+                };
+                self.new_window(&before, shows, turned_to_it)?
             }
         };
         let id = window.ok_or("open_not_found: it did not open a window")?;

@@ -59,6 +59,10 @@ impl Look {
     ];
 }
 
+/// From here on a question gets a scroll bar, so that the buttons stay on the
+/// screen.
+const LONG_QUESTION: usize = 420;
+
 /// One `freefall ask` or one line typed in the panel.
 struct Wanted {
     text: String,
@@ -104,6 +108,7 @@ pub struct Ui {
     /// Set while code changes a picker, which is not the user choosing.
     filling: Cell<bool>,
     collapsed: Cell<bool>,
+    quitting: Cell<bool>,
     /// The current task said how it ended.
     over: Cell<bool>,
 }
@@ -182,6 +187,7 @@ impl Ui {
             app: gtk::ComboBoxText::new(),
             hint: label("", "quiet"),
             filling: Cell::new(false),
+            quitting: Cell::default(),
             collapsed: Cell::new(false),
             over: Cell::new(true),
         });
@@ -585,13 +591,16 @@ impl Ui {
         text.set_line_wrap(true);
         text.set_line_wrap_mode(pango::WrapMode::WordChar);
         text.set_max_width_chars(44);
-        let whole = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
-        whole.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-        whole.set_propagate_natural_height(true);
-        whole.set_max_content_height(220);
-        whole.set_overlay_scrolling(false);
-        whole.add(&text);
-        self.notice.add(&whole);
+        if question.chars().count() < LONG_QUESTION {
+            self.notice.add(&text);
+        } else {
+            let whole = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+            whole.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+            whole.set_size_request(340, 200);
+            whole.set_overlay_scrolling(false);
+            whole.add(&text);
+            self.notice.add(&whole);
+        }
         let buttons = row(8);
         buttons.set_halign(gtk::Align::End);
         for (name, primary, act) in choices {
@@ -660,11 +669,16 @@ impl Ui {
     }
 
     pub fn call(self: &Rc<Self>, call: Call, answer: Answer) {
+        if self.quitting.get() {
+            // No answer: the caller may start the app anew.
+            return;
+        }
         match call {
             Call::Show => self.show(),
             Call::Toggle => self.toggle(),
             Call::Stop => self.stop(),
             Call::Quit => {
+                self.quitting.set(true);
                 self.worker.stop();
                 gtk::main_quit();
             }
@@ -689,8 +703,11 @@ impl Ui {
                 };
                 drop(settings);
                 self.submit(wanted);
+                return;
             }
         }
+        let text = String::new();
+        answer.send(Reply::Done { ok: true, text });
     }
 
     pub fn event(self: &Rc<Self>, event: Event) {

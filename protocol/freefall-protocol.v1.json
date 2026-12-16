@@ -162,7 +162,7 @@
       "properties": {
         "held": {"type": "array", "items": {"type": "string"}},
         "frontmost_app": {"type": ["string", "null"]},
-        "pointer": {"type": "object", "required": ["x", "y"], "additionalProperties": false,
+        "pointer": {"type": ["object", "null"], "description": "null: not known right now.", "required": ["x", "y"], "additionalProperties": false,
                     "properties": {"x": {"type": "number"}, "y": {"type": "number"}}},
         "drive_consent": {"type": "boolean"},
         "ax_focus": {"type": "object", "required": ["role", "title"], "additionalProperties": false,
@@ -282,7 +282,9 @@
         "confirm_id": {"type": "string"},
         "cmd_id": {"type": ["string", "null"]},
         "summary": {"type": "string"},
-        "countdown_s": {"type": "number"}
+        "countdown_s": {"type": "number"},
+        "element": {"type": "object", "required": ["table", "n"], "additionalProperties": false,
+                    "properties": {"table": {"type": "string"}, "n": {"type": "integer", "minimum": 1}}}
       },
       "examples": [{"confirm_id": "0004", "cmd_id": "0004", "summary": "press return (send)", "countdown_s": 60}]
     },

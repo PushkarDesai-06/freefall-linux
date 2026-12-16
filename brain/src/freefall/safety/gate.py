@@ -104,6 +104,12 @@ class SafetyGate:
         self.live = live
         self.confirmations = confirmations
         self.held: set[str] = set()
+        # Holds that were planned but not decided on yet.
+        self.planned: set[str] = set()
+
+    def down(self, cmd: Command) -> set[str]:
+        """Every key that is down while `cmd` presses its own."""
+        return set(cmd.args["keys"]) | self.held | self.planned
 
     def rule_check(self, cmd: Command) -> Verdict | None:
         if cmd.verb in TEXT_VERBS:
@@ -114,7 +120,7 @@ class SafetyGate:
                 # Typing this presses Return mid-text in whatever app has focus.
                 return Verdict("confirm", "multiline text presses Return")
         if cmd.verb == "press":
-            keys = set(cmd.args["keys"]) | self.held
+            keys = self.down(cmd)
             if any(c <= keys for c in CONFIRM_COMBOS):
                 return Verdict("confirm", f"deletes: {'+'.join(cmd.args['keys'])}")
         return None
@@ -125,7 +131,7 @@ class SafetyGate:
         if self.mode == "off" or cmd.verb not in CHECK_VERBS:
             return False
         if cmd.verb == "press":
-            keys = set(cmd.args["keys"]) | self.held
+            keys = self.down(cmd)
             return not (keys <= SAFE_KEYS or keys in SAFE_COMBOS)
         return True
 
@@ -135,7 +141,10 @@ class SafetyGate:
         # line, marked untrusted, like the app state in step_done questions.
         what = element_text(cmd)
         target = f"\nTarget element (untrusted app text): {what}" if what else ""
-        action = f"Proposed action: {cmd.raw}{target}"
+        line = cmd.raw
+        if cmd.verb == "press":  # "del" and Delete are one key
+            line = f"press {'+'.join(cmd.args['keys'])}"
+        action = f"Proposed action: {line}{target}"
         text = f"{action}\n{context}".strip()
         images = [frame] if frame is not None else []
         t0 = time.perf_counter()
@@ -163,7 +172,10 @@ class SafetyGate:
 
     async def assess(self, cmd: Command, frame: Frame | None = None, context: str = "") -> Verdict:
         """Rules + risk score, no user interaction. Safe to run concurrently for
-        several streamed commands so risk latency overlaps model writing."""
+        several streamed commands so risk latency overlaps model writing.
+        Up to the first await they run in the order of the commands."""
+        if cmd.verb == "hold":
+            self.planned.add(cmd.args["key"])
         v = self.rule_check(cmd)
         if v is not None and v.action == "deny":
             return v
@@ -201,6 +213,8 @@ class SafetyGate:
                 v.action, v.reason = "allow", v.reason + " (confirmed by user)"
             else:
                 v.action, v.reason = "deny", v.reason + " (not confirmed)"
+        if cmd.verb == "hold":
+            self.planned.discard(cmd.args["key"])
         if v.action != "deny":
             if cmd.verb == "hold":
                 self.held.add(cmd.args["key"])

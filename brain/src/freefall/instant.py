@@ -74,6 +74,12 @@ def _clean(text: str) -> str:
     return s.rstrip(" .!").strip()
 
 
+def _typed(text: str) -> str | None:
+    """What follows "type", to the letter. None for any other request."""
+    verb, _, rest = _POLITE.sub("", text.strip()).partition(" ")
+    return rest.strip() if verb.lower() == "type" else None
+
+
 def _quoted(s: str) -> str | None:
     s = s.strip()
     if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'“":
@@ -99,15 +105,14 @@ def match(text: str, *, last_scroll: tuple[float, int, int] | None = None, now: 
     verb = verb.lower()
     rest = rest.strip()
 
-    if verb == "type" and rest:
-        q = _quoted(rest)
-        if q is not None:
-            body = q
-        else:
+    typed = _typed(text)
+    if typed:
+        body = _quoted(typed) or _quoted(rest)
+        if body is None:
             # Unquoted: literal text only when it does not read like a task
             # ("type a reply to Anna" goes to the model; quote it to type it).
-            body = rest
-            if _ARTICLE.match(body) or _TASKY.search(body):
+            body = typed
+            if _ARTICLE.match(body) or _TASKY.search(body.rstrip(".!?")) or re.search(r"\bplease\b", body, re.I):
                 return None
         if not body or len(body) > MAX_TYPE_CHARS or "\n" in body or not body.isprintable():
             return None

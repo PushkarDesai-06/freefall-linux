@@ -1,7 +1,7 @@
 //! Reading and pressing an app's buttons and fields through AT-SPI, the
 //! accessibility bus that GTK, Qt, Firefox and Chromium speak.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -130,6 +130,10 @@ pub struct Access {
     apps: HashMap<u32, String>,
     /// Does this bus name belong to that process? Names are never used twice.
     kin: RefCell<HashMap<(String, u32), bool>>,
+    /// A call went unanswered during this look.
+    unheard: Cell<bool>,
+    /// This look ended before everything was seen.
+    cut_short: Cell<bool>,
     /// The window that has the keyboard.
     pub active: Option<WindowId>,
     abort: Abort,
@@ -167,10 +171,6 @@ async fn look<T>(abort: &Abort, work: impl Future<Output = T>) -> Option<T> {
     }
 }
 
-async fn limited<T>(limit: Duration, work: impl Future<Output = zbus::Result<T>>) -> Option<T> {
-    in_time(limit, work).await?.ok()
-}
-
 impl Access {
     pub fn connect(abort: Abort) -> Result<Access, String> {
         let joining = look(&abort, Access::join(abort.clone()));
@@ -200,6 +200,8 @@ impl Access {
             connection: CONNECTIONS.fetch_add(1, Ordering::Relaxed),
             apps: HashMap::new(),
             kin: RefCell::default(),
+            unheard: Cell::default(),
+            cut_short: Cell::default(),
             active: None,
             abort,
         })
@@ -212,7 +214,7 @@ impl Access {
                 let bus = zbus::fdo::DBusProxy::new(&self.bus).await?;
                 Ok(bus.get_id().await?)
             };
-            limited(CALL_LIMIT, ask).await.is_some()
+            self.heard(ask).await.is_some()
         })
     }
 
@@ -229,6 +231,17 @@ impl Access {
         let within = process::belongs_to(owner, pid);
         self.kin.borrow_mut().insert(key, within);
         within
+    }
+
+    /// The answer to one call. Remembers when there was none in time.
+    async fn heard<T>(&self, call: impl Future<Output = zbus::Result<T>>) -> Option<T> {
+        match in_time(CALL_LIMIT, call).await {
+            Some(answer) => answer.ok(),
+            None => {
+                self.unheard.set(true);
+                None
+            }
+        }
     }
 
     async fn proxy(&self, node: &Node, interface: &'static str) -> zbus::Result<Proxy<'static>> {
@@ -259,10 +272,8 @@ impl Access {
         B: serde::Serialize + zbus::zvariant::DynamicType,
         T: serde::de::DeserializeOwned + zbus::zvariant::Type,
     {
-        limited(CALL_LIMIT, async {
-            self.proxy(node, interface).await?.call(method, body).await
-        })
-        .await
+        self.heard(async { self.proxy(node, interface).await?.call(method, body).await })
+            .await
     }
 
     async fn text_property(&self, node: &Node, name: &'static str) -> String {
@@ -270,7 +281,7 @@ impl Access {
             let proxy = self.proxy(node, "Accessible").await?;
             proxy.get_property::<String>(name).await
         };
-        limited(CALL_LIMIT, read).await.unwrap_or_default()
+        self.heard(read).await.unwrap_or_default()
     }
 
     async fn children(&self, node: &Node) -> Vec<Node> {
@@ -369,7 +380,7 @@ impl Access {
                 .get_connection_unix_process_id(bus.try_into().map_err(zbus::Error::from)?)
                 .await?)
         };
-        limited(CALL_LIMIT, ask).await
+        self.heard(ask).await
     }
 
     /// The accessible window behind a Hyprland window.
@@ -448,6 +459,7 @@ impl Access {
             let mut next = Vec::new();
             for batch in level.chunks(AT_ONCE) {
                 if seen.len() >= MAX_NODES || Instant::now() > end {
+                    self.cut_short.set(true);
                     return seen;
                 }
                 let looks = batch
@@ -548,7 +560,7 @@ impl Access {
                     let proxy = self.proxy(&seen.node, "Value").await?;
                     proxy.get_property::<f64>("CurrentValue").await
                 };
-                limited(CALL_LIMIT, read).await.map(|v| format!("{v}"))
+                self.heard(read).await.map(|v| format!("{v}"))
             }
             "checkbox" | "radio" => Some(
                 if states.has(States::CHECKED) {
@@ -576,7 +588,7 @@ impl Access {
             let proxy = self.proxy(node, "Text").await?;
             proxy.get_property::<i32>("CharacterCount").await
         };
-        let end = limited(CALL_LIMIT, count).await?.min(at_most);
+        let end = self.heard(count).await?.min(at_most);
         self.call_with(node, "Text", "GetText", &(0i32, end)).await
     }
 
@@ -612,9 +624,24 @@ impl Access {
         work: impl AsyncFnOnce(&mut Access) -> Result<T, String>,
     ) -> Result<T, String> {
         let abort = self.abort.clone();
+        self.unheard.set(false);
+        self.cut_short.set(false);
         let seen = wait(look(&abort, work(self)));
         abort.check()?;
         seen.unwrap_or_else(|| Err("stale_target: the app does not answer".into()))
+    }
+
+    /// The same, when half an answer is no answer: what was not heard may be
+    /// the very thing that had to be known.
+    fn looking_closely<T>(
+        &mut self,
+        work: impl AsyncFnOnce(&mut Access) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let seen = self.looking(work)?;
+        if self.unheard.get() {
+            return Err("stale_target: the app does not answer".into());
+        }
+        Ok(seen)
     }
 
     pub fn elements(&mut self, window: &Window) -> Result<Vec<Element>, String> {
@@ -647,7 +674,7 @@ impl Access {
         y: f64,
     ) -> Result<Option<Element>, String> {
         let pid = window.process.pid;
-        self.looking(async |access| {
+        self.looking_closely(async |access| {
             let Some(frame) = access.find_frame(window).await.transpose()? else {
                 return Ok(None);
             };
@@ -670,6 +697,9 @@ impl Access {
                 }
                 at = one.parent;
             }
+            if access.cut_short.get() {
+                return Err("stale_target: the app has too much to look through".into());
+            }
             Ok(None)
         })
     }
@@ -679,7 +709,7 @@ impl Access {
         let Some(node) = Node::from_handle(handle, self.connection) else {
             return Ok(None);
         };
-        self.looking(async |access| {
+        self.looking_closely(async |access| {
             let Some(frame) = access.find_frame(window).await.transpose()? else {
                 return Ok(None);
             };
@@ -701,7 +731,7 @@ impl Access {
             let proxy = self.proxy(node, "Action").await?;
             proxy.get_property::<i32>("NActions").await
         };
-        let count = limited(CALL_LIMIT, read).await.unwrap_or(0).min(16);
+        let count = self.heard(read).await.unwrap_or(0).min(16);
         let mut names = Vec::new();
         for i in 0..count {
             names.push(
@@ -752,24 +782,64 @@ impl Access {
         })
     }
 
-    /// Insert at the cursor of a field, as typing would.
-    pub fn insert(&mut self, handle: &Handle, text: &str) -> bool {
+    /// The first selection of a field: where it starts and ends.
+    pub fn selection(&mut self, handle: &Handle) -> Option<(i32, i32)> {
+        wait(async {
+            let node = Node::from_handle(handle, self.connection)?;
+            let count: i32 = self.call(&node, "Text", "GetNSelections").await?;
+            if count < 1 {
+                return None;
+            }
+            let (start, end) = self
+                .call_with::<_, (i32, i32)>(&node, "Text", "GetSelection", &0i32)
+                .await?;
+            (start < end).then_some((start, end))
+        })
+    }
+
+    /// Insert at the cursor of a field, or instead of what is `selected`, as
+    /// typing would.
+    pub fn insert(
+        &mut self,
+        handle: &Handle,
+        text: &str,
+        selected: Option<(i32, i32)>,
+    ) -> Inserted {
         wait(async {
             let Some(node) = Node::from_handle(handle, self.connection) else {
-                return false;
+                return Inserted::Refused;
             };
             if !self.states(&node).await.has(States::EDITABLE) {
-                return false;
+                return Inserted::Refused;
+            }
+            if let Some(range) = selected {
+                if self.abort.check().is_err() {
+                    return Inserted::Refused;
+                }
+                self.unheard.set(false);
+                let gone: Option<bool> = self
+                    .call_with(&node, "EditableText", "DeleteText", &range)
+                    .await;
+                match gone {
+                    Some(true) => {}
+                    _ if self.unheard.get() => return Inserted::Unknown,
+                    // Typing on the keyboard replaces it.
+                    _ => return Inserted::Refused,
+                }
             }
             let caret = async {
                 let proxy = self.proxy(&node, "Text").await?;
                 proxy.get_property::<i32>("CaretOffset").await
             };
-            let caret = limited(CALL_LIMIT, caret).await.unwrap_or(0).max(0);
+            let caret = match selected {
+                Some((start, _)) => start,
+                None => self.heard(caret).await.unwrap_or(0).max(0),
+            };
             let length = text.chars().count() as i32;
             if self.abort.check().is_err() {
-                return false;
+                return Inserted::Refused;
             }
+            self.unheard.set(false);
             let inserted: Option<bool> = self
                 .call_with(&node, "EditableText", "InsertText", &(caret, text, length))
                 .await;
@@ -778,7 +848,11 @@ impl Access {
                 self.call_with::<_, bool>(&node, "Text", "SetCaretOffset", &(caret + length))
                     .await;
             }
-            inserted.unwrap_or(false)
+            match inserted {
+                Some(true) => Inserted::Done,
+                None if self.unheard.get() => Inserted::Unknown,
+                _ => Inserted::Refused,
+            }
         })
     }
 
@@ -813,6 +887,15 @@ impl Access {
             self.states(&node).await.has(States::FOCUSABLE)
         })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Inserted {
+    Done,
+    /// Not there, so it can be typed instead.
+    Refused,
+    /// The app did not say, so typing might write it twice.
+    Unknown,
 }
 
 const PRESSES: [&str; 9] = [

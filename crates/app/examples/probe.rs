@@ -100,6 +100,7 @@ fn main() -> Result<(), String> {
                 region,
                 size: [region.w as u32, region.h as u32],
                 windows: None,
+                on_screen: vec![],
             };
             for line in lines {
                 println!(

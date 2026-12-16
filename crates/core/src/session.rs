@@ -96,15 +96,8 @@ enum Pending {
     },
 }
 
-/// What exactly the user said yes to.
-#[derive(Debug, Clone, PartialEq)]
-enum Approval {
-    /// An element by its number. Its table never changes, and the element is
-    /// compared with it before it is used.
-    Numbered,
-    /// What was under the point when the user was asked.
-    Seen(Option<Seen>),
-}
+/// What the user was asked about, and said yes to. None: nothing known.
+type Approval = Option<Seen>;
 
 #[derive(Debug, Clone, PartialEq)]
 struct Seen {
@@ -381,8 +374,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             self.updates.push(Update::AskOver { id: ask.into() });
             self.desktop.user_turn(!self.open_asks.is_empty());
             if approved {
-                self.approved
-                    .insert(command.cmd_id.clone(), Approval::Seen(Some(about)));
+                self.approved.insert(command.cmd_id.clone(), Some(about));
                 self.queue.push_front(command);
                 return self.run_queue();
             }
@@ -556,7 +548,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
                     );
                 }
                 self.free_the_hands()?;
-                let (question, about) = self.question(&r.summary);
+                let (question, about) = self.question(&r.summary, r.element.as_ref());
                 self.updates.push(Update::Ask {
                     id: r.confirm_id.clone(),
                     question,
@@ -592,12 +584,16 @@ impl<T: Transport, D: Desktop> Session<T, D> {
     }
 
     /// What the user is asked, with the name of what a click would hit.
-    fn question(&mut self, summary: &str) -> (String, Approval) {
+    fn question(&mut self, summary: &str, element: Option<&ElementRef>) -> (String, Approval) {
         let (line, note) = words::split_note(summary);
         let parsed = lines::parse(line);
         if parsed.as_ref().is_ok_and(|l| l.element().is_some()) {
-            let question = words::describe_fully(line, words::quoted(note));
-            return (question, Approval::Numbered);
+            let about = element.and_then(|e| self.numbered(e));
+            let question = match &about {
+                Some(about) if matches!(parsed, Ok(Line::PressElement { .. })) => about.question(),
+                _ => words::describe_fully(line, words::quoted(note)),
+            };
+            return (question, about);
         }
         let place = match parsed {
             Ok(Line::Click { x, y, .. }) => Some((x, y)),
@@ -609,7 +605,14 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             None if place.is_some() => "click something without a name".into(),
             None => words::describe_fully(line, None),
         };
-        (question, Approval::Seen(hit))
+        (question, hit)
+    }
+
+    /// An element as the table has it that the model was shown.
+    fn numbered(&self, element: &ElementRef) -> Option<Seen> {
+        let table = self.tables.iter().find(|t| t.id == element.table)?;
+        let (_, row) = table.rows.get((element.n as usize).checked_sub(1)?)?;
+        Some(Seen::of(&table.window, row))
     }
 
     /// What a click at this place in the newest frame would reach.
@@ -662,6 +665,8 @@ impl<T: Transport, D: Desktop> Session<T, D> {
     fn capture(&mut self) -> Result<(), String> {
         let began = Instant::now();
         let windows = self.desktop.windows();
+        let visible = windows.iter().filter(|w| w.visible);
+        let showing = visible.map(|w| (w.id, w.rect)).collect();
         let hidden_aim = || {
             windows
                 .iter()
@@ -707,6 +712,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             region,
             size: frame.size,
             windows,
+            on_screen: showing,
         };
         let same_place = self.frames.back().is_some_and(|(_, m)| *m == mapping);
         if same && same_place && self.last_sent.is_some_and(|t| t.elapsed() < HEARTBEAT) {
@@ -851,11 +857,11 @@ impl<T: Transport, D: Desktop> Session<T, D> {
     }
 
     fn send_state(&mut self) -> Result<(), String> {
-        let (x, y) = self.desktop.pointer().unwrap_or_default();
+        let pointer = self.desktop.pointer().map(|(x, y)| Point { x, y });
         let state = ClientState {
             held: self.desktop.held(),
             frontmost_app: self.frontmost(),
-            pointer: Point { x, y },
+            pointer,
             drive_consent: self.cfg.drive_consent,
         };
         if self.last_state.as_ref() == Some(&state) {
@@ -1030,14 +1036,25 @@ impl<T: Transport, D: Desktop> Session<T, D> {
     /// must not have moved since.
     fn locate(&mut self, mapping: &Mapping, x: i64, y: i64) -> Result<(f64, f64), String> {
         let (x, y) = mapping.to_desktop(x, y)?;
-        let shown = mapping.windows.as_ref();
-        let shown = shown.and_then(|shown| shown.iter().find(|(_, r)| r.contains(x, y)));
-        if let Some((id, rect)) = shown
-            && !(self.desktop.windows().iter()).any(|w| w.id == *id && w.rect == *rect)
+        if let Some((id, rect)) = mapping.window_at(x, y)
+            && !(self.desktop.windows().iter()).any(|w| w.id == id && w.rect == rect)
         {
             return Err("stale_target: the window moved".into());
         }
         Ok((x, y))
+    }
+
+    /// Nothing may have opened on top of it either.
+    fn still_on_top(
+        mapping: &Mapping,
+        x: f64,
+        y: f64,
+        now: Option<WindowId>,
+    ) -> Result<(), String> {
+        if mapping.window_at(x, y).map(|(id, _)| id) == now {
+            return Ok(());
+        }
+        Err("stale_target: another window is there now".into())
     }
 
     fn rehearse(&mut self, c: &WireCommand, line: &Line) -> Result<Outcome, String> {
@@ -1207,8 +1224,8 @@ impl<T: Transport, D: Desktop> Session<T, D> {
     fn window_at(&mut self, mapping: &Mapping, x: f64, y: f64) -> Option<Window> {
         let windows = self.desktop.windows();
         match &mapping.windows {
-            Some(shown) => {
-                let id = shown.iter().find(|(_, r)| r.contains(x, y))?.0;
+            Some(_) => {
+                let (id, _) = mapping.window_at(x, y)?;
                 windows.into_iter().find(|w| w.id == id)
             }
             None => windows
@@ -1230,10 +1247,9 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         }
         let about = Seen::of(window, element);
         match self.approved.get(&c.cmd_id) {
-            Some(Approval::Numbered) => return Ok(None),
-            Some(Approval::Seen(Some(seen))) if *seen == about => return Ok(None),
+            Some(Some(seen)) if *seen == about => return Ok(None),
             // The yes was for something else, whatever this one is called.
-            Some(Approval::Seen(_)) => {}
+            Some(_) => {}
             None if risk::is_risky(element) => {}
             None => return Ok(None),
         }
@@ -1340,7 +1356,9 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         if mapping.windows.is_none() && self.desktop.own_panels().iter().any(|p| p.contains(x, y)) {
             return Err("own_window".into());
         }
-        let window = self.window_at(mapping, x, y).ok_or("no_element_here")?;
+        let window = self.window_at(mapping, x, y);
+        Self::still_on_top(mapping, x, y, window.as_ref().map(|w| w.id))?;
+        let window = window.ok_or("no_element_here")?;
         if self.cfg.scope.allows(&window) {
             Ok(window)
         } else {
@@ -1352,7 +1370,10 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         if let Some(window) = self.window(self.aim).filter(|w| self.cfg.scope.allows(w)) {
             return Ok(window);
         }
-        // The last window closed: carry on in whichever one is in front now.
+        if self.cfg.scope.app().is_none() {
+            // Whatever is in front now is what the user is working in.
+            return Err("stale_target: the window worked in is gone; open or click in one".into());
+        }
         self.aim = self.starting_window();
         self.window(self.aim)
             .ok_or_else(|| "no_element_here: no window to type in".into())
@@ -1360,6 +1381,16 @@ impl<T: Transport, D: Desktop> Session<T, D> {
 
     fn drive(&mut self, c: &WireCommand, line: &Line) -> Result<Outcome, String> {
         if *line == Line::ReleaseAll {
+            for button in [
+                lines::Button::Left,
+                lines::Button::Right,
+                lines::Button::Middle,
+            ] {
+                let name = format!("mouse {}", button.name());
+                if self.desktop.held().contains(&name) {
+                    self.drive(c, &Line::ReleaseMouse { button })?;
+                }
+            }
             self.desktop.release_all();
             return Ok(via("virtual-input"));
         }
@@ -1380,7 +1411,9 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         let mut spots = Vec::new();
         for (x, y) in &places {
             let (x, y) = self.locate(&mapping, *x, *y)?;
-            spots.push((x, y, self.drive_target(x, y)?));
+            let spot = self.drive_target(x, y)?;
+            Self::still_on_top(&mapping, x, y, spot.window.map(|(id, _)| id))?;
+            spots.push((x, y, spot));
         }
         let mut spots = spots.into_iter();
         let mut guard = Guard {
@@ -1442,7 +1475,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
                 Err(e) if unread(&e) => {
                     let about = Seen::unreadable(window);
                     let agreed = matches!(self.approved.get(&c.cmd_id),
-                        Some(Approval::Seen(Some(seen))) if *seen == about);
+                        Some(Some(seen)) if *seen == about);
                     if agreed || !self.cfg.confirmations {
                         return Ok(None);
                     }
@@ -1457,9 +1490,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         match (window, element) {
             (Some(window), Some(element)) => self.ask_first(c, &window, &element),
             _ => match self.approved.get(&c.cmd_id) {
-                Some(Approval::Seen(Some(_))) => {
-                    Err("stale_target: what the user said yes to is gone".into())
-                }
+                Some(Some(_)) => Err("stale_target: what the user said yes to is gone".into()),
                 _ => Ok(None),
             },
         }

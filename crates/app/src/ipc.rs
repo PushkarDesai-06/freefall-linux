@@ -62,7 +62,8 @@ pub enum Delivery {
     NoAnswer,
 }
 
-/// Sends a call that has no answer, and waits until it was handled.
+/// Sends a call that is answered with a plain "done", and waits for that. An
+/// app that hangs up without it is just closing.
 pub fn deliver(call: &Call, patience: Duration) -> Delivery {
     let send = || {
         let mut stream = UnixStream::connect(socket_path().ok()?).ok()?;
@@ -80,6 +81,7 @@ pub fn deliver(call: &Call, patience: Duration) -> Delivery {
         Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
             Delivery::NoAnswer
         }
+        _ if rest.is_empty() => Delivery::NotRunning,
         _ => Delivery::Done,
     }
 }

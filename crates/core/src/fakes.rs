@@ -19,6 +19,7 @@ pub struct State {
     pub elements: Vec<Element>,
     pub panels: Vec<Rect>,
     pub gone: Vec<Process>,
+    pub lost_pointer: bool,
     pub shortcuts: Vec<Vec<String>>,
     pub apps: Vec<(String, WindowId)>,
     /// Everything done, as text, in order.
@@ -116,7 +117,7 @@ impl Desktop for FakeDesktop {
         self.state.borrow().active
     }
     fn pointer(&mut self) -> Option<(f64, f64)> {
-        Some((5.0, 6.0))
+        (!self.state.borrow().lost_pointer).then_some((5.0, 6.0))
     }
     fn own_panels(&mut self) -> Vec<Rect> {
         self.state.borrow().panels.clone()
@@ -258,7 +259,11 @@ impl Desktop for FakeDesktop {
         self.state.borrow().held.clone()
     }
     fn release_all(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.state.borrow_mut().held)
+        let held = std::mem::take(&mut self.state.borrow_mut().held);
+        if held.iter().any(|h| h.starts_with("mouse ")) {
+            self.log("back to where it began".into());
+        }
+        held
     }
     fn focus(&mut self, window: &Window) -> Result<(), String> {
         self.state.borrow_mut().active = Some(window.id);

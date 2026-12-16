@@ -149,7 +149,7 @@ fn everything_the_app_sends_fits_the_spec() {
         &ClientState {
             held: vec![],
             frontmost_app: None,
-            pointer: Point { x: 1.0, y: 2.0 },
+            pointer: Some(Point { x: 1.0, y: 2.0 }),
             drive_consent: false,
         },
     );

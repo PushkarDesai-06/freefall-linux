@@ -185,6 +185,8 @@ pub trait Desktop {
     fn post(&mut self, events: &[InputEvent], guard: &Guard) -> Result<&'static str, String>;
     /// Keys and buttons held down by `post`.
     fn held(&self) -> Vec<String>;
+    /// Lets go of everything and says what that was. A drag is called off: it
+    /// goes back to where it began first.
     fn release_all(&mut self) -> Vec<String>;
 
     fn focus(&mut self, window: &Window) -> Result<(), String>;

@@ -109,6 +109,9 @@ impl Handle {
         self.abort.clear();
         // Before anything else, so that Esc works from the first moment on.
         let monitor = Monitor::watch(self.abort.clone());
+        if task.mode == Mode::Drive {
+            monitor.hands().soon();
+        }
         self.send(Request::Run {
             task,
             wait,
@@ -135,8 +138,9 @@ struct Worker {
     emit: Box<dyn Fn(Event) + Send>,
     /// Here while no session has it.
     desktop: Option<Linux>,
-    brain: Option<Brain>,
+    /// Dropped before the brain, which waits for it to hang up.
     session: Option<Live>,
+    brain: Option<Brain>,
     /// Something broke, so the next task starts with fresh connections.
     trouble: bool,
 }
@@ -293,10 +297,10 @@ impl Worker {
         } else {
             error
         };
-        let summary = if stopped {
-            "Stopped".to_string()
-        } else {
-            error.clone()
+        let summary = match self.abort.reason() {
+            Some(StopReason::UserInput) => "Stopped because you took over".into(),
+            _ if stopped => "Stopped".into(),
+            _ => error.clone(),
         };
         if !stopped {
             self.trouble = true;

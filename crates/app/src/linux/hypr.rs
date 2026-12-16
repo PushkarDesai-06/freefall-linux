@@ -327,16 +327,18 @@ impl Hypr {
             // Two levels are below the windows, and a full screen window is
             // above all but the last one.
             .filter(|(level, _)| level == "3" || (level == "2" && !fullscreen))
-            .flat_map(|(_, layers)| layers)
-            .filter(|l| l.pid != me || l.namespace == panel)
-            .filter(|l| l.rect().contains(x, y))
-            .filter_map(|l| {
+            .flat_map(|(level, layers)| layers.into_iter().map(move |l| (level == "3", l)))
+            .filter(|(_, l)| l.pid != me || l.namespace == panel)
+            .filter(|(_, l)| l.rect().contains(x, y))
+            .filter_map(|(overlay, l)| {
                 let address = u64::from_str_radix(l.address.strip_prefix("0x")?, 16).ok()?;
                 let whole_screen = monitors.iter().any(|m| {
                     let (a, b) = (m.rect(), l.rect());
                     (a.w - b.w).abs() < 2.0 && (a.h - b.h).abs() < 2.0
                 });
-                Some((address, whole_screen))
+                // Desktop shells draw their frame on a sheet that lets clicks
+                // through. On the last level, a sheet is there to be clicked.
+                Some((address, overlay || !whole_screen))
             })
             .collect();
         found.sort_unstable();
@@ -345,7 +347,7 @@ impl Hypr {
                 let owner = process::of(u32::try_from(c.pid).ok()?)?;
                 Some((c.id()?, owner))
             }),
-            covered: found.iter().any(|(_, whole_screen)| !whole_screen),
+            covered: found.iter().any(|(_, solid)| *solid),
             layers: found.into_iter().map(|(address, _)| address).collect(),
         })
     }
