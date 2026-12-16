@@ -310,17 +310,17 @@ impl Hypr {
     }
 
     /// What a click here reaches. Freefall's own drawings let clicks through.
-    pub fn spot(&self, x: f64, y: f64, panel: &str) -> Spot {
-        let monitors = self.monitors().unwrap_or_default();
-        let clients = self.clients(&monitors).unwrap_or_default();
+    pub fn spot(&self, x: f64, y: f64, panel: &str) -> Result<Spot, String> {
+        let blind = |e| format!("input_failed: cannot tell what is on top: {e}");
+        let monitors = self.monitors().map_err(blind)?;
+        let clients = self.clients(&monitors).map_err(blind)?;
         let window = clients
             .iter()
             .find(|(c, visible)| *visible && c.rect().contains(x, y))
             .map(|(c, _)| c);
         let fullscreen = window.is_some_and(|c| c.fullscreen > 1);
         let me = std::process::id() as i64;
-        let all: std::collections::HashMap<String, Layers> =
-            self.json("layers").unwrap_or_default();
+        let all: std::collections::HashMap<String, Layers> = self.json("layers").map_err(blind)?;
         let mut found: Vec<(u64, bool)> = all
             .into_values()
             .flat_map(|l| l.levels)
@@ -340,14 +340,14 @@ impl Hypr {
             })
             .collect();
         found.sort_unstable();
-        Spot {
+        Ok(Spot {
             window: window.and_then(|c| {
                 let owner = process::of(u32::try_from(c.pid).ok()?)?;
                 Some((c.id()?, owner))
             }),
             covered: found.iter().any(|(_, whole_screen)| !whole_screen),
             layers: found.into_iter().map(|(address, _)| address).collect(),
-        }
+        })
     }
 
     /// Does this window still belong to that program? Addresses are reused.

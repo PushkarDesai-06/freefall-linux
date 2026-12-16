@@ -153,6 +153,24 @@ def test_scroll_runs_fast_and_without_a_model(no_model):
     assert statistics.median(took) < 50
 
 
+def test_a_click_lands_at_the_pointer(no_model):
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "media.frame.meta", seq=17, display=0, region=[100, 50, 256, 192])
+            await send(ws, "client.state", pointer={"x": 140, "y": 70})
+            await send(ws, "input.text.append", text="click")
+            c = await next_command(ws)
+            assert c["line"].startswith("click 20 10")
+            await ack(ws, c)
+            await asyncio.wait_for(s.job, 1)
+
+            await send(ws, "client.state", pointer={"x": 5, "y": 5})
+            await send(ws, "input.text.append", text="click")
+            assert "Say what to click" in (await until(ws, "error", code="instant"))["message"]
+
+    asyncio.run(run())
+
+
 def test_a_first_command_that_fails_still_ends(no_model):
     async def run():
         async with client("guide") as (ws, s):

@@ -287,7 +287,8 @@ pub fn parse(line: &str) -> Result<Line, String> {
             match rest {
                 "all" if !hold => Line::ReleaseAll,
                 key if !is_key(key) => return Err(format!("unknown key {key:?}")),
-                key if hold => Line::Hold { key: key.into() },
+                "ctrl" | "shift" | "alt" | "super" if hold => Line::Hold { key: rest.into() },
+                _ if hold => return Err("only ctrl, shift, alt and super can be held".into()),
                 key => Line::Release { key: key.into() },
             }
         }

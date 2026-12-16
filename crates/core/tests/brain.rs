@@ -17,6 +17,8 @@ use freefall_core::transport::WsTransport;
 const TOKEN: &str = "test-token";
 const SOON: Duration = Duration::from_secs(5);
 
+const SCRIPT: &str = "click 640 360\ntype \"hello\"\ndone \"all done\"\n";
+
 struct Brain {
     child: Child,
     port: u16,
@@ -36,11 +38,14 @@ fn brain() -> Option<Brain> {
         eprintln!("skipped: {} is not installed", exe.display());
         return None;
     }
+    let script = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("script.txt");
+    std::fs::write(&script, SCRIPT).unwrap();
     let mut child = Command::new(exe)
+        .env("FREEFALL_FAKE_SCRIPT_FILE", script)
         .args([
             "serve",
             "--provider",
-            "fake:demo",
+            "fake:test",
             "--port",
             "0",
             "--exit-with-app",

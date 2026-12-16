@@ -119,3 +119,8 @@ def test_every_command_has_one_strict_spelling():
         "open 'Text Editor'": 'open "Text Editor"',
     }.items():
         assert format_command(parse_line(loose, width=100, height=100, elements=table)) == strict, loose
+
+
+def test_only_modifiers_can_be_held():
+    assert isinstance(parse_line("hold delete"), Rejected)
+    assert isinstance(parse_line("release delete"), Command)

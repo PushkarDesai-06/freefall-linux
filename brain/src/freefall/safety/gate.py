@@ -114,7 +114,7 @@ class SafetyGate:
                 # Typing this presses Return mid-text in whatever app has focus.
                 return Verdict("confirm", "multiline text presses Return")
         if cmd.verb == "press":
-            keys = set(cmd.args["keys"])
+            keys = set(cmd.args["keys"]) | self.held
             if any(c <= keys for c in CONFIRM_COMBOS):
                 return Verdict("confirm", f"deletes: {'+'.join(cmd.args['keys'])}")
         return None
@@ -125,7 +125,7 @@ class SafetyGate:
         if self.mode == "off" or cmd.verb not in CHECK_VERBS:
             return False
         if cmd.verb == "press":
-            keys = set(cmd.args["keys"])
+            keys = set(cmd.args["keys"]) | self.held
             return not (keys <= SAFE_KEYS or keys in SAFE_COMBOS)
         return True
 

@@ -23,6 +23,8 @@ pub const PANEL_NAMESPACE: &str = "freefall-panel";
 const PANEL_COVER: [u8; 3] = [0x2a, 0x2d, 0x36];
 const OPEN_LIMIT: Duration = Duration::from_secs(10);
 const KEYS_AT_ONCE: usize = 10;
+/// The compositor reports whole points.
+const POINTER_SLACK: f64 = 2.0;
 
 pub struct Linux {
     hypr: Hypr,
@@ -108,9 +110,10 @@ impl Linux {
             self.access = Some(Access::connect(self.abort.clone())?);
             self.awake.again();
         }
-        self.access
-            .as_mut()
-            .ok_or_else(|| "no accessibility".into())
+        let active = self.hypr.active();
+        let access = self.access.as_mut().ok_or("no accessibility")?;
+        access.active = active;
+        Ok(access)
     }
 
     fn layout(&mut self) -> &Layout {
@@ -246,7 +249,7 @@ impl Desktop for Linux {
         self.abort.sleep(wait)
     }
 
-    fn spot(&mut self, x: f64, y: f64) -> Spot {
+    fn spot(&mut self, x: f64, y: f64) -> Result<Spot, String> {
         self.hypr.spot(x, y, PANEL_NAMESPACE)
     }
 
@@ -383,8 +386,14 @@ impl Desktop for Linux {
                 let focused = self.access()?.focus(&element.handle);
                 self.field = focused.then(|| (window.id, element.clone()));
                 self.abort.check()?;
-                if !text.contains('\n') && self.access()?.insert(&element.handle, text) {
+                // In a field of one line, Enter means something of its own.
+                let whole = !text.contains('\n') || self.access()?.takes_lines(&element.handle);
+                if whole && self.access()?.insert(&element.handle, text) {
                     return Ok("ax-insert");
+                }
+                self.abort.check()?;
+                if !focused {
+                    return Err("not_editable: that field does not take the keyboard".into());
                 }
                 if element.role != "field" && element.role != "combobox" {
                     return Err("not_editable".into());
@@ -462,15 +471,30 @@ impl Desktop for Linux {
             }
             _ => Ok(()),
         };
+        let still = |x: f64, y: f64, spot: &Spot| -> Result<bool, String> {
+            let there = hypr.cursor().is_some_and(|(px, py)| {
+                (px - x).abs() <= POINTER_SLACK && (py - y).abs() <= POINTER_SLACK
+            });
+            if !there {
+                return Err("input_failed: the pointer did not get there".into());
+            }
+            Ok(hypr.spot(x, y, PANEL_NAMESPACE)? == *spot)
+        };
         let may_press = || match &guard.aimed_at {
-            Some((x, y, spot)) if hypr.spot(*x, *y, PANEL_NAMESPACE) != *spot => {
+            Some((x, y, spot)) if !still(*x, *y, spot)? => {
                 Err("stale_target: something else is there now".to_string())
             }
             _ => Ok(()),
         };
+        let may_let_go = || match &guard.let_go {
+            LetGo::Anywhere => Ok(()),
+            LetGo::Over(x, y, spot) if still(*x, *y, spot)? => Ok(()),
+            _ => Err("off_target_window: something else is there, nothing was dropped".into()),
+        };
         let checks = Checks {
             may_type: &may_type,
             may_press: &may_press,
+            may_let_go: &may_let_go,
         };
         let posted = self.wayland.post(events, &places, &self.abort, &checks);
         posted.map(|_| "virtual-input").map_err(|e| {
@@ -501,6 +525,7 @@ impl Desktop for Linux {
         if !self.hypr.owns(window.id, window.process) {
             return Err("stale_target: that window is gone".into());
         }
+        self.abort.check()?;
         self.hypr.focus(window.id)?;
         let end = Instant::now() + Duration::from_millis(800);
         while self.hypr.active() != Some(window.id) {
@@ -529,6 +554,7 @@ impl Desktop for Linux {
                     Some(id) => Some(id),
                     None => {
                         let command = format!("gtk-launch {}", shell_word(&app.id));
+                        self.abort.check()?;
                         self.hypr
                             .launch(&command, focus)
                             .map_err(|e| format!("input_failed: {e}"))?;
@@ -541,6 +567,7 @@ impl Desktop for Linux {
                 let viewer = folder_app()
                     .and_then(|id| self.apps.by_id(&id))
                     .ok_or("open_not_found: no app is set up to show folders")?;
+                self.abort.check()?;
                 self.hypr
                     .launch(&command, focus)
                     .map_err(|e| format!("input_failed: {e}"))?;

@@ -89,6 +89,9 @@ pub struct Wayland {
     pointer: HashMap<String, ZwlrVirtualPointerV1>,
     keyboard: Option<VirtualKeyboard>,
     last_monitor: Option<String>,
+    /// Where it was sent last, and where a button went down last.
+    pointer_at: Option<(f64, f64)>,
+    pressed_at: Option<(f64, f64)>,
     started: Instant,
     held_keys: Vec<String>,
     held_buttons: Vec<Button>,
@@ -163,7 +166,9 @@ enum Request<'a> {
 /// Asked right before a key or a button goes down.
 pub struct Checks<'a> {
     pub may_type: &'a dyn Fn() -> Result<(), String>,
+    /// Also before each turn of the wheel.
     pub may_press: &'a dyn Fn() -> Result<(), String>,
+    pub may_let_go: &'a dyn Fn() -> Result<(), String>,
 }
 
 impl Wayland {
@@ -205,6 +210,8 @@ impl Wayland {
             pointer: HashMap::new(),
             keyboard: None,
             last_monitor: None,
+            pointer_at: None,
+            pressed_at: None,
             started: Instant::now(),
             held_keys: Vec::new(),
             held_buttons: Vec::new(),
@@ -372,13 +379,17 @@ impl Wayland {
                 InputEvent::ButtonDown(b) => {
                     (checks.may_press)()?;
                     abort.check()?;
+                    self.pressed_at = self.pointer_at;
                     self.button(*b, true)?;
                 }
-                InputEvent::ButtonUp(b) => self.button(*b, false)?,
-                InputEvent::Scroll { dx, dy } => {
-                    (checks.may_press)()?;
-                    self.scroll(*dx, *dy, abort)?;
+                InputEvent::ButtonUp(b) => {
+                    if let Err(e) = (checks.may_let_go)() {
+                        self.take_back(monitors)?;
+                        return Err(e);
+                    }
+                    self.button(*b, false)?;
                 }
+                InputEvent::Scroll { dx, dy } => self.scroll(*dx, *dy, abort, checks)?,
                 InputEvent::KeyDown(key) => {
                     // This can take a while, so it comes before the checks.
                     self.ready_for_keys()?;
@@ -439,6 +450,7 @@ impl Wayland {
             .ok_or("input_failed: off the screen")?;
         let pointer = self.pointer_on(name)?;
         self.last_monitor = Some(name.clone());
+        self.pointer_at = Some((x, y));
         // Sixteenths of a point keep clicks exact on scaled monitors.
         let at = |v: f64| (v * 16.0).round() as u32;
         pointer.motion_absolute(self.time(), at(x - r.x), at(y - r.y), at(r.w), at(r.h));
@@ -467,7 +479,19 @@ impl Wayland {
         Ok(())
     }
 
-    fn scroll(&mut self, dx: i64, dy: i64, abort: &Abort) -> Result<(), String> {
+    /// A drag that may not end here goes back to where it began, so that
+    /// letting go there drops nothing on anybody.
+    fn take_back(&mut self, monitors: &[(String, Rect)]) -> Result<(), String> {
+        let Some((x, y)) = self.pressed_at else {
+            return Ok(());
+        };
+        self.move_to(x, y, monitors)?;
+        self.pump()?;
+        std::thread::sleep(Duration::from_millis(30));
+        Ok(())
+    }
+
+    fn scroll(&mut self, dx: i64, dy: i64, abort: &Abort, checks: &Checks) -> Result<(), String> {
         let pointer = self.last_pointer()?;
         for (axis, amount) in [(Axis::HorizontalScroll, dx), (Axis::VerticalScroll, dy)] {
             if amount == 0 {
@@ -478,6 +502,7 @@ impl Wayland {
                 .clamp(1.0, 60.0) as u32;
             let sign = amount.signum() as i32;
             for _ in 0..notches {
+                (checks.may_press)()?;
                 abort.check()?;
                 pointer.axis_source(AxisSource::Wheel);
                 pointer.axis_discrete(self.time(), axis, 15.0 * sign as f64, sign);

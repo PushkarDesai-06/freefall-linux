@@ -248,6 +248,8 @@ pub struct SessionCreated {
     pub brain: String,
     #[serde(default)]
     pub provider: Option<String>,
+    #[serde(default)]
+    pub decider: Option<String>,
 }
 
 #[derive(Deserialize, Debug, Clone, PartialEq)]

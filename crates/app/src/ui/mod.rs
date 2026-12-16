@@ -335,7 +335,7 @@ impl Ui {
             .iter()
             .find(|(mode, _, _)| *mode == settings.mode)
             .map_or("", |(_, _, hint)| hint);
-        let where_to = match settings::company(&settings.model) {
+        let where_to = match settings::recipient(&settings.model) {
             Some(company) => format!("Shares the screen with {company} while it works."),
             None => "Nothing leaves this computer.".into(),
         };
@@ -583,8 +583,15 @@ impl Ui {
         self.notice.style_context().add_class("asking");
         let text = label(question, "said");
         text.set_line_wrap(true);
+        text.set_line_wrap_mode(pango::WrapMode::WordChar);
         text.set_max_width_chars(44);
-        self.notice.add(&text);
+        let whole = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+        whole.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        whole.set_propagate_natural_height(true);
+        whole.set_max_content_height(220);
+        whole.set_overlay_scrolling(false);
+        whole.add(&text);
+        self.notice.add(&whole);
         let buttons = row(8);
         buttons.set_halign(gtk::Align::End);
         for (name, primary, act) in choices {

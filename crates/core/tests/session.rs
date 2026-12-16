@@ -491,10 +491,69 @@ fn a_notification_is_not_part_of_the_only_app() {
 fn held_keys_count_towards_a_shortcut() {
     let mut t = Test::started(Mode::Drive, screen());
     assert_eq!(t.line("hold alt"), Ok("virtual-input".into()));
-    assert_eq!(t.line("hold tab"), err("blocked_shortcut"));
+    assert_eq!(t.line("press tab"), err("blocked_shortcut"));
     assert!(t.state.borrow().held.is_empty(), "an error lets go");
+    assert_eq!(t.line("hold tab"), err("bad_command"));
     assert_eq!(t.line("hold ctrl"), Ok("virtual-input".into()));
     assert_eq!(t.line("type \"w\""), err("blocked_shortcut"));
+}
+
+#[test]
+fn what_is_dragged_is_not_dropped_on_a_stranger() {
+    let mut t = Test::started(Mode::Drive, notes_only());
+    t.state.borrow_mut().opens = Some(window(9, 90, "Chat", RECT));
+    let away = Rect {
+        x: 300.0,
+        y: 100.0,
+        ..RECT
+    };
+    t.state.borrow_mut().opens.as_mut().unwrap().rect = away;
+    assert_eq!(t.line("drag 20 600 1200 600"), err("off_target_window"));
+    assert_eq!(t.log().last().unwrap(), "back to where it began");
+}
+
+#[test]
+fn an_app_that_does_not_answer_is_asked_about() {
+    let mut t = Test::started(Mode::Drive, screen());
+    t.state.borrow_mut().busy_app = true;
+    t.send_line("click 900 700 left", None);
+    assert_eq!(t.result(), None);
+    t.session.answer("local-c1", true).unwrap();
+    assert_eq!(t.result(), Some(Ok("virtual-input".into())));
+}
+
+#[test]
+fn nothing_is_held_while_the_user_answers() {
+    let mut t = Test::started(Mode::Drive, screen());
+    assert_eq!(t.line("hold ctrl"), Ok("virtual-input".into()));
+    t.send_line("click 250 120 left", None);
+    assert_eq!(t.result(), None);
+    assert!(t.state.borrow().held.is_empty());
+}
+
+#[test]
+fn a_hint_that_changes_needs_a_new_yes() {
+    let mut t = Test::started(Mode::Background, screen());
+    let hint = |t: &Test, text: &str| {
+        t.state.borrow_mut().elements[0].description = text.into();
+    };
+    hint(&t, "Delete the draft");
+    t.send_line("click 150 120 left", None);
+    assert_eq!(t.result(), None);
+    assert!(
+        matches!(t.seen.last(), Some(Update::Ask { question, .. }) if question == "press “Save” (Delete the draft)")
+    );
+    hint(&t, "Delete the account");
+    t.session.answer("local-c1", true).unwrap();
+    assert_eq!(t.result(), None, "asks again");
+}
+
+#[test]
+fn keys_work_after_a_window_changed_its_size() {
+    let mut t = Test::started(Mode::Drive, notes_only());
+    t.state.borrow_mut().windows[0].rect.w -= 50.0;
+    assert_eq!(t.line("press ctrl+s"), Ok("virtual-input".into()));
+    assert_eq!(t.line("click 20 20 left"), err("stale_target"));
 }
 
 #[test]

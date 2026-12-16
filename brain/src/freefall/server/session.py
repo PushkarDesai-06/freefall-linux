@@ -16,6 +16,7 @@ from ..brain import BrainConfig
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
 from ..commands import PIXELS
+from ..config import split_spec
 from ..decide import get_decider
 from ..elements import ElementStore
 from ..providers import get_provider
@@ -116,8 +117,12 @@ class Session:
 
     def scripted_ok(self, mode):
         """May a scripted model (fake:) send input in `mode`? Dry-run and Guide
-        always; Background only for a session bound to one declared app."""
-        return mode in ("dry-run", "guide") or (mode == "background" and bool(self.target_app))
+        always. The demo promises to touch nothing; other scripts may act in
+        Background in a session bound to one declared app (tests)."""
+        if mode in ("dry-run", "guide"):
+            return True
+        demo = split_spec(self.cfg.provider)[1] == "demo"
+        return mode == "background" and bool(self.target_app) and not demo
 
     async def create(self, data):
         modes, displays = data.get("modes", []), data.get("displays", [])
@@ -369,6 +374,16 @@ class Session:
         "mode_unavailable": "that mode is not available",
     }
 
+    def pointer_in(self, frame):
+        """The user's pointer in this frame's pixels, or None when unknown.
+        `instant.plan` leaves out one that is outside the frame."""
+        try:
+            x, y = (float(self.state["pointer"][k]) for k in ("x", "y"))
+            left, top, width, height = map(float, frame.meta["region"])
+            return int((x - left) * frame.width / width // 1), int((y - top) * frame.height / height // 1)
+        except (KeyError, TypeError, ValueError, ZeroDivisionError, OverflowError):
+            return None
+
     async def run_instant(self, b, t, intent):
         """The matched lines go through the same safety gate, mode checks and
         app acknowledgements as a model's lines; no model is called."""
@@ -377,7 +392,7 @@ class Session:
         frame = self.ring.newest() or await self.ring.wait_first()
         if frame is None:
             raise instant.InstantError("No screen frame arrived yet.")
-        lines = instant.plan(intent, frame.width, frame.height)
+        lines = instant.plan(intent, frame.width, frame.height, self.pointer_in(frame))
         await b.raw(lines)
         failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
         self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)

@@ -2,7 +2,9 @@
 //! closes, so it never outlives the app.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::net::TcpStream;
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -172,14 +174,53 @@ impl Brain {
         Err("the brain took too long to start".into())
     }
 
-    pub fn connect(&self) -> Result<WsTransport, String> {
-        WsTransport::connect(self.port, &self.token, Duration::from_secs(10))
+    pub fn connect(&self, abort: &Abort) -> Result<WsTransport, String> {
+        let transport = WsTransport::connect(self.port, &self.token, Duration::from_secs(10))?;
+        if self.child.is_none() {
+            // No child whose end would tell.
+            let (line, left) = transport.line().map_err(|e| e.to_string())?;
+            let abort = abort.clone();
+            std::thread::spawn(move || {
+                wait_for_hang_up(&line);
+                if !left.load(Ordering::SeqCst) {
+                    abort.trip(StopReason::BrainLost);
+                }
+            });
+        }
+        Ok(transport)
+    }
+
+    /// A brain the user started may work with something else than was chosen
+    /// and agreed to.
+    pub fn check(&self, (provider, decider): &(String, String)) -> Result<(), String> {
+        if self.child.is_some() || (*provider == self.model && decider == "local") {
+            return Ok(());
+        }
+        Err(format!(
+            "the brain you started works with {provider} and checks with {decider}; \
+             start it with --provider {} --decider local",
+            self.model
+        ))
     }
 
     pub fn alive(&mut self) -> bool {
         self.child
             .as_mut()
             .is_none_or(|c| matches!(c.try_wait(), Ok(None)))
+    }
+}
+
+fn wait_for_hang_up(line: &TcpStream) {
+    let mut end = libc::pollfd {
+        fd: line.as_raw_fd(),
+        events: libc::POLLRDHUP,
+        revents: 0,
+    };
+    // SAFETY: one valid entry, and `line` stays open meanwhile.
+    while unsafe { libc::poll(&mut end, 1, -1) } < 0 {
+        if std::io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+            return;
+        }
     }
 }
 

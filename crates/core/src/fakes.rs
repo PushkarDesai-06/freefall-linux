@@ -32,6 +32,8 @@ pub struct State {
     pub opens: Option<Window>,
     /// Notifications and bars.
     pub layers: Vec<Rect>,
+    /// The app does not answer questions about its elements.
+    pub busy_app: bool,
     pub captures: Vec<String>,
     /// Changes the JPEG bytes, as a changed screen does.
     pub screen: u8,
@@ -135,6 +137,9 @@ impl Desktop for FakeDesktop {
         Ok(self.state.borrow().elements.clone())
     }
     fn element_at(&mut self, _window: &Window, x: f64, y: f64) -> Result<Option<Element>, String> {
+        if self.state.borrow().busy_app {
+            return Err("stale_target: the app does not answer".into());
+        }
         Ok(self
             .state
             .borrow()
@@ -186,7 +191,7 @@ impl Desktop for FakeDesktop {
         self.log(format!("type {text:?} in {}", window.app));
         Ok("window-keys")
     }
-    fn spot(&mut self, x: f64, y: f64) -> Spot {
+    fn spot(&mut self, x: f64, y: f64) -> Result<Spot, String> {
         let s = self.state.borrow();
         let hit = |r: &Rect| r.contains(x, y);
         let window = s.windows.iter().find(|w| w.visible && hit(&w.rect));
@@ -194,11 +199,11 @@ impl Desktop for FakeDesktop {
             .filter(|i| hit(&s.layers[*i]))
             .map(|i| i as u64)
             .collect();
-        Spot {
+        Ok(Spot {
             window: window.map(|w| (w.id, w.process)),
             covered: layers.iter().any(|i| s.layers[*i as usize] != SCREEN),
             layers,
-        }
+        })
     }
     fn post(&mut self, events: &[InputEvent], guard: &Guard) -> Result<&'static str, String> {
         for event in events {
@@ -209,9 +214,20 @@ impl Desktop for FakeDesktop {
             let presses = matches!(event, InputEvent::ButtonDown(_) | InputEvent::Scroll { .. });
             if presses
                 && let Some((x, y, spot)) = &guard.aimed_at
-                && self.spot(*x, *y) != *spot
+                && self.spot(*x, *y)? != *spot
             {
                 return Err("stale_target: something else is there now".into());
+            }
+            if matches!(event, InputEvent::ButtonUp(_)) {
+                let back = match &guard.let_go {
+                    LetGo::Anywhere => false,
+                    LetGo::Over(x, y, spot) => self.spot(*x, *y)? != *spot,
+                    LetGo::Back => true,
+                };
+                if back {
+                    self.log("back to where it began".into());
+                    return Err("off_target_window: nothing was dropped".into());
+                }
             }
             let interrupt = self.state.borrow_mut().interrupt_next_post.take();
             if let Some(reason) = interrupt {

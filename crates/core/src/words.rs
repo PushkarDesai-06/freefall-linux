@@ -45,6 +45,21 @@ pub fn quoted(note: &str) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+/// For a question: text to be typed in full, and where Enter is pressed. What
+/// the user says yes to must not be cut off.
+pub fn describe_fully(line: &str, target: Option<&str>) -> String {
+    let Ok(Line::Type { text } | Line::TypeElement { text, .. }) = lines::parse(line) else {
+        return describe(line, target);
+    };
+    let enters = text.matches('\n').count();
+    let whole = format!("type “{}”", text.replace('\n', " ⏎ "));
+    match enters {
+        0 => whole,
+        1 => format!("{whole}, pressing Enter once"),
+        n => format!("{whole}, pressing Enter {n} times"),
+    }
+}
+
 /// "press ctrl+s" -> "press Ctrl+S". Text that is not a command stays as it is.
 /// `target` names the button or field the line is aimed at.
 pub fn describe(line: &str, target: Option<&str>) -> String {

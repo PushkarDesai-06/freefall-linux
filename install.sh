@@ -20,7 +20,7 @@ quit_app() { if [[ -x "$bin/freefall" ]]; then "$bin/freefall" quit >/dev/null 2
 
 if [[ "${1:-}" == "--remove" ]]; then
   quit_app
-  rm -rf "$brain" "$brains" "$data/freefall/install.lock"
+  rm -rf "$brain" "$brains"
   rm -f "$bin/freefall" "$entry" "$icon"
   echo "Removed. Your settings are still in ${XDG_CONFIG_HOME:-$HOME/.config}/freefall."
   exit 0

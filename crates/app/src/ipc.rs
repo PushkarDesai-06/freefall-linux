@@ -14,7 +14,8 @@ use std::time::Duration;
 use freefall_core::protocol::Mode;
 use serde::{Deserialize, Serialize};
 
-const PATIENCE: Duration = Duration::from_secs(6);
+/// For the app to answer.
+pub const PATIENCE: Duration = Duration::from_secs(6);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "kebab-case")]
@@ -62,11 +63,11 @@ pub enum Delivery {
 }
 
 /// Sends a call that has no answer, and waits until it was handled.
-pub fn deliver(call: &Call) -> Delivery {
+pub fn deliver(call: &Call, patience: Duration) -> Delivery {
     let send = || {
         let mut stream = UnixStream::connect(socket_path().ok()?).ok()?;
-        stream.set_read_timeout(Some(PATIENCE)).ok()?;
-        stream.set_write_timeout(Some(PATIENCE)).ok()?;
+        stream.set_read_timeout(Some(patience)).ok()?;
+        stream.set_write_timeout(Some(patience)).ok()?;
         let line = serde_json::to_string(call).ok()? + "\n";
         stream.write_all(line.as_bytes()).ok()?;
         Some(stream)

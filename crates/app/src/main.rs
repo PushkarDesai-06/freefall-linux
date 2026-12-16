@@ -105,7 +105,7 @@ fn parse_ask(args: &[&str]) -> Result<Call, String> {
 
 /// Passes `call` to the running app.
 fn tell(call: Call) -> ExitCode {
-    match ipc::deliver(&call) {
+    match ipc::deliver(&call, ipc::PATIENCE) {
         Delivery::Done => ExitCode::SUCCESS,
         Delivery::NotRunning => fail(NOT_RUNNING),
         Delivery::NoAnswer => fail("Freefall is running but does not answer"),
@@ -141,9 +141,10 @@ fn ask(call: Call) -> ExitCode {
 /// The lock of the running app, or None when one runs and got the call.
 fn take_over(call: &Call) -> Result<Option<File>, String> {
     // One that is just starting or closing has no socket for a moment.
-    let end = Instant::now() + Duration::from_secs(8);
+    let end = Instant::now() + ipc::PATIENCE;
     loop {
-        match ipc::deliver(call) {
+        let left = end.saturating_duration_since(Instant::now());
+        match ipc::deliver(call, left.max(Duration::from_millis(1))) {
             Delivery::Done => return Ok(None),
             Delivery::NoAnswer => return Err("Freefall is running but does not answer".into()),
             Delivery::NotRunning => {}

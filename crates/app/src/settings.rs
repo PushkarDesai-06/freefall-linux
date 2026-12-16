@@ -65,7 +65,7 @@ pub fn model_name(spec: &str) -> &str {
 
 /// Who receives pictures of the screen, going by the name of the model.
 /// None: they stay on this computer.
-pub fn company(spec: &str) -> Option<String> {
+fn company(spec: &str) -> Option<String> {
     let vendor = vendor(spec);
     let name = match vendor.as_str() {
         "fake" => return None,
@@ -84,9 +84,9 @@ fn vendor(spec: &str) -> String {
 }
 
 /// Who really receives them: a vendor's address can be set to another server.
-fn recipient(spec: &str) -> Option<String> {
+pub fn recipient(spec: &str) -> Option<String> {
     if let Some(port) = brain::own_port() {
-        return Some(format!("the brain you started on port {port}"));
+        return Some(format!("the brain you started on port {port}, with {spec}"));
     }
     let company = company(spec)?;
     // These run their own programs, which have no address to set here.

@@ -461,6 +461,8 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
             if verb == "release" and tokens[0].lower() == "all":
                 return Command("release", {"key": "all"}, raw, index)
             return bad(f"unknown key {tokens[0]!r}")
+        if verb == "hold" and key not in MODIFIERS:
+            return bad("hold takes ctrl, shift, alt or super; use press for other keys")
         return Command(verb, {"key": key, "modifier": key in MODIFIERS}, raw, index)
 
     if verb == "wait":

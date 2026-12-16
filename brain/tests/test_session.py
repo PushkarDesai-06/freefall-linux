@@ -188,6 +188,15 @@ def test_scripted_models_never_act_on_the_whole_desktop():
     asyncio.run(run())
 
 
+def test_the_demo_never_acts_not_even_in_one_app():
+    async def run():
+        async with client("background", config=Config(provider="fake:demo"), target_app="Notes") as (ws, s):
+            await send(ws, "input.text.append", text="show me")
+            assert (await until(ws, "error"))["code"] == "dry_run_only"
+
+    asyncio.run(run())
+
+
 def test_the_gate_stays_on_for_real_input_whatever_the_config_says():
     decider = FakeDecider({"risk": 4})
     s = Session(Config(decider="fake", risk_check="off"))

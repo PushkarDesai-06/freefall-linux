@@ -106,3 +106,11 @@ def test_task_store():
     store.done(b.id)
     assert store.active() is None and "one" in store.summary() and "two" not in store.summary()
     store.close()
+
+
+def test_held_keys_are_part_of_the_shortcut():
+    gate = SafetyGate()
+    press = parse_line("press delete")
+    assert gate.rule_check(press) is None
+    gate.held = {"shift"}
+    assert gate.rule_check(press).action == "confirm"

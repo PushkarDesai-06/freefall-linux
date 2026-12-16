@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use async_io::Timer;
 use freefall_core::abort::Abort;
-use freefall_core::desktop::{Element, Handle, Rect, Window};
+use freefall_core::desktop::{Element, Handle, Rect, Window, WindowId};
 use futures_util::future::{join_all, select};
 use futures_util::{FutureExt, join, pin_mut};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue};
@@ -21,6 +21,8 @@ const CALL_LIMIT: Duration = Duration::from_millis(900);
 const WALK_LIMIT: Duration = Duration::from_millis(900);
 /// For one whole look at an app, however slowly it answers.
 const LOOK_LIMIT: Duration = Duration::from_millis(2500);
+/// For turning accessibility on or off.
+const SWITCH_LIMIT: Duration = Duration::from_millis(1500);
 const DESCRIBE_LIMIT: Duration = Duration::from_millis(1000);
 const MAX_NODES: usize = 3000;
 const MAX_DEPTH: usize = 60;
@@ -37,17 +39,28 @@ struct Node {
     path: OwnedObjectPath,
 }
 
+/// The accessible window of a window on screen.
+#[derive(Clone)]
+struct Frame {
+    node: Node,
+    /// How far its coordinates are from the desktop's.
+    dx: f64,
+    dy: f64,
+}
+
 /// Counts connections. A restarted bus hands out the same names again, so a
 /// handle is good only for the connection it came from.
 static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
 
 impl Node {
-    fn handle(&self, connection: u64) -> Handle {
-        Handle(format!("{connection}|{}|{}", self.bus, self.path.as_str()))
+    fn handle(&self, connection: u64, frame: &Node) -> Handle {
+        let (path, frame) = (self.path.as_str(), frame.path.as_str());
+        Handle(format!("{connection}|{frame}|{}|{path}", self.bus))
     }
 
     fn from_handle(handle: &Handle, connection: u64) -> Option<Node> {
         let (from, rest) = handle.0.split_once('|')?;
+        let (_, rest) = rest.split_once('|')?;
         let (bus, path) = rest.split_once('|')?;
         if from.parse() != Ok(connection) {
             return None;
@@ -63,11 +76,13 @@ impl Node {
 struct States(u64);
 
 impl States {
+    const ACTIVE: u32 = 1;
     const CHECKED: u32 = 4;
     const EDITABLE: u32 = 7;
     const ENABLED: u32 = 8;
     const FOCUSABLE: u32 = 11;
     const FOCUSED: u32 = 12;
+    const MULTI_LINE: u32 = 17;
     const SENSITIVE: u32 = 24;
     const SHOWING: u32 = 25;
     const CHECKABLE: u32 = 41;
@@ -115,6 +130,8 @@ pub struct Access {
     apps: HashMap<u32, String>,
     /// Does this bus name belong to that process? Names are never used twice.
     kin: RefCell<HashMap<(String, u32), bool>>,
+    /// The window that has the keyboard.
+    pub active: Option<WindowId>,
     abort: Abort,
 }
 
@@ -156,31 +173,35 @@ async fn limited<T>(limit: Duration, work: impl Future<Output = zbus::Result<T>>
 
 impl Access {
     pub fn connect(abort: Abort) -> Result<Access, String> {
-        wait(async {
-            let session = Connection::session()
-                .await
-                .map_err(|e| format!("no session bus: {e}"))?;
-            let launcher = Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus")
-                .await
-                .map_err(|e| e.to_string())?;
-            let address: String = launcher
-                .call("GetAddress", &())
-                .await
-                .map_err(|e| format!("accessibility is not running (at-spi2-core): {e}"))?;
-            let bus = async {
-                let address: zbus::Address = address.as_str().try_into()?;
-                zbus::connection::Builder::address(address)?.build().await
-            };
-            let bus = bus
-                .await
-                .map_err(|e| format!("cannot join the accessibility bus: {e}"))?;
-            Ok(Access {
-                bus,
-                connection: CONNECTIONS.fetch_add(1, Ordering::Relaxed),
-                apps: HashMap::new(),
-                kin: RefCell::default(),
-                abort,
-            })
+        let joining = look(&abort, Access::join(abort.clone()));
+        wait(joining).unwrap_or_else(|| Err("the accessibility bus does not answer".into()))
+    }
+
+    async fn join(abort: Abort) -> Result<Access, String> {
+        let session = Connection::session()
+            .await
+            .map_err(|e| format!("no session bus: {e}"))?;
+        let launcher = Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus")
+            .await
+            .map_err(|e| e.to_string())?;
+        let address: String = launcher
+            .call("GetAddress", &())
+            .await
+            .map_err(|e| format!("accessibility is not running (at-spi2-core): {e}"))?;
+        let bus = async {
+            let address: zbus::Address = address.as_str().try_into()?;
+            zbus::connection::Builder::address(address)?.build().await
+        };
+        let bus = bus
+            .await
+            .map_err(|e| format!("cannot join the accessibility bus: {e}"))?;
+        Ok(Access {
+            bus,
+            connection: CONNECTIONS.fetch_add(1, Ordering::Relaxed),
+            apps: HashMap::new(),
+            kin: RefCell::default(),
+            active: None,
+            abort,
         })
     }
 
@@ -351,9 +372,14 @@ impl Access {
         limited(CALL_LIMIT, ask).await
     }
 
-    /// The accessible window behind a Hyprland window, and how far its
-    /// coordinates are from the desktop's.
-    async fn frame(&mut self, window: &Window) -> Option<(Node, f64, f64)> {
+    /// The accessible window behind a Hyprland window.
+    async fn frame(&mut self, window: &Window) -> Result<Frame, String> {
+        self.find_frame(window)
+            .await
+            .unwrap_or_else(|| Err("this app does not share its controls".into()))
+    }
+
+    async fn find_frame(&mut self, window: &Window) -> Option<Result<Frame, String>> {
         let bus = self.app(window.process.pid).await?;
         let root = Node {
             bus,
@@ -375,7 +401,20 @@ impl Access {
             let size = rect.as_ref().map_or(1e6, near);
             (!titled, !states.has(States::SHOWING), size as i64)
         };
-        let best = (0..frames.len()).min_by_key(|i| score(&facts[*i]))?;
+        let top = facts.iter().map(score).min()?;
+        let mut alike: Vec<usize> = (0..frames.len())
+            .filter(|i| score(&facts[*i]) == top)
+            .collect();
+        if alike.len() > 1 {
+            // Two windows with one title and one size: one may be in front.
+            let in_front = self.active == Some(window.id);
+            alike.retain(|i| facts[*i].2.has(States::ACTIVE) == in_front);
+        }
+        let [best] = alike[..] else {
+            return Some(Err(
+                "stale_target: two windows of this app look the same".into()
+            ));
+        };
         let frame = facts[best].1.unwrap_or(Rect {
             w: window.rect.w,
             h: window.rect.h,
@@ -391,7 +430,11 @@ impl Access {
         };
         let dx = window.rect.x - frame.x - margin(frame.w, window.rect.w);
         let dy = window.rect.y - frame.y - margin(frame.h, window.rect.h);
-        Some((frames[best].clone(), dx, dy))
+        Some(Ok(Frame {
+            node: frames[best].clone(),
+            dx,
+            dy,
+        }))
     }
 
     /// Breadth first over everything showing, limited in time and size.
@@ -432,7 +475,7 @@ impl Access {
         seen
     }
 
-    async fn describe(&self, seen: &Seen, pid: u32, dx: f64, dy: f64) -> Element {
+    async fn describe(&self, seen: &Seen, pid: u32, frame: &Frame) -> Element {
         let node = &seen.node;
         let role = role(seen.role_number);
         let secret = seen.role_number == PASSWORD_TEXT
@@ -467,7 +510,7 @@ impl Access {
         };
         let r = seen.rect;
         Element {
-            handle: node.handle(self.connection),
+            handle: node.handle(self.connection, &frame.node),
             role,
             name: clean(name),
             description: clean(description),
@@ -475,8 +518,8 @@ impl Access {
             enabled: seen.states.has(States::ENABLED) || seen.states.has(States::SENSITIVE),
             secret,
             rect: Rect {
-                x: r.x + dx,
-                y: r.y + dy,
+                x: r.x + frame.dx,
+                y: r.y + frame.dy,
                 ..r
             },
         }
@@ -577,11 +620,8 @@ impl Access {
     pub fn elements(&mut self, window: &Window) -> Result<Vec<Element>, String> {
         let pid = window.process.pid;
         self.looking(async |access| {
-            let (frame, dx, dy) = access
-                .frame(window)
-                .await
-                .ok_or("this app does not share its controls")?;
-            let seen = access.walk(frame, pid, None).await;
+            let frame = access.frame(window).await?;
+            let seen = access.walk(frame.node.clone(), pid, None).await;
             let listed: Vec<&Seen> = seen
                 .iter()
                 .filter(|s| !matches!(role(s.role_number), "group" | "window") && s.rect.w > 0.0)
@@ -589,7 +629,7 @@ impl Access {
             let end = Instant::now() + DESCRIBE_LIMIT;
             let mut out = Vec::with_capacity(listed.len());
             for batch in listed.chunks(AT_ONCE) {
-                let all = batch.iter().map(|s| access.describe(s, pid, dx, dy));
+                let all = batch.iter().map(|s| access.describe(s, pid, &frame));
                 out.extend(join_all(all).await);
                 if Instant::now() > end {
                     break;
@@ -608,11 +648,11 @@ impl Access {
     ) -> Result<Option<Element>, String> {
         let pid = window.process.pid;
         self.looking(async |access| {
-            let Some((frame, dx, dy)) = access.frame(window).await else {
+            let Some(frame) = access.find_frame(window).await.transpose()? else {
                 return Ok(None);
             };
-            let (x, y) = (x - dx, y - dy);
-            let seen = access.walk(frame, pid, Some((x, y))).await;
+            let (x, y) = (x - frame.dx, y - frame.dy);
+            let seen = access.walk(frame.node.clone(), pid, Some((x, y))).await;
             let here = (0..seen.len()).filter(|i| seen[*i].rect.contains(x, y));
             let mut at = here.max_by_key(|i| (seen[*i].depth, *i));
             while let Some(i) = at {
@@ -626,7 +666,7 @@ impl Access {
                     _ => true,
                 };
                 if found {
-                    return Ok(Some(access.describe(one, pid, dx, dy).await));
+                    return Ok(Some(access.describe(one, pid, &frame).await));
                 }
                 at = one.parent;
             }
@@ -640,15 +680,16 @@ impl Access {
             return Ok(None);
         };
         self.looking(async |access| {
-            let Some((_, dx, dy)) = access.frame(window).await else {
+            let Some(frame) = access.find_frame(window).await.transpose()? else {
                 return Ok(None);
             };
-            if !access.within(&node, pid).await {
+            let same_window = node.handle(access.connection, &frame.node) == *handle;
+            if !same_window || !access.within(&node, pid).await {
                 return Ok(None);
             }
             match access.look(node, pid, 0, None).await {
                 Some((seen, _)) if seen.states.has(States::SHOWING) => {
-                    Ok(Some(access.describe(&seen, pid, dx, dy).await))
+                    Ok(Some(access.describe(&seen, pid, &frame).await))
                 }
                 _ => Ok(None),
             }
@@ -744,15 +785,24 @@ impl Access {
     /// The field with the keyboard focus inside a window.
     pub fn focused_field(&mut self, window: &Window) -> Option<Handle> {
         let found = self.looking(async |access| {
-            let Some((frame, _, _)) = access.frame(window).await else {
-                return Ok(None);
-            };
-            let seen = access.walk(frame, window.process.pid, None).await;
+            let frame = access.frame(window).await?;
+            let top = frame.node.clone();
+            let seen = access.walk(top, window.process.pid, None).await;
             let typed = |s: &&Seen| s.states.has(States::FOCUSED) && s.states.has(States::EDITABLE);
             let field = seen.iter().rev().find(typed);
-            Ok(field.map(|s| s.node.handle(access.connection)))
+            Ok(field.map(|s| s.node.handle(access.connection, &frame.node)))
         });
         found.ok().flatten()
+    }
+
+    /// Is this a field where Enter starts a new line?
+    pub fn takes_lines(&mut self, handle: &Handle) -> bool {
+        wait(async {
+            let Some(node) = Node::from_handle(handle, self.connection) else {
+                return false;
+            };
+            self.states(&node).await.has(States::MULTI_LINE)
+        })
     }
 
     pub fn can_focus(&mut self, handle: &Handle) -> bool {
@@ -807,7 +857,7 @@ pub struct Awake {
 
 impl Awake {
     pub fn wake() -> Awake {
-        let set = wait(async {
+        let set = async {
             let session = Connection::session().await.ok()?;
             let was_on = Awake::read(&session).await?;
             if was_on {
@@ -815,8 +865,9 @@ impl Awake {
             }
             Awake::write(&session, true).await?;
             Some(session)
-        });
-        Awake { session: set }
+        };
+        let session = wait(in_time(SWITCH_LIMIT, set)).flatten();
+        Awake { session }
     }
 
     /// The flag is gone when the accessibility service restarted.
@@ -858,7 +909,7 @@ impl Awake {
 impl Drop for Awake {
     fn drop(&mut self) {
         if let Some(session) = self.session.take() {
-            wait(Awake::write(&session, false));
+            wait(in_time(SWITCH_LIMIT, Awake::write(&session, false)));
         }
     }
 }
@@ -892,7 +943,7 @@ mod tests {
             bus: ":1.7".into(),
             path,
         };
-        let handle = node.handle(4);
+        let handle = node.handle(4, &node);
         assert_eq!(Node::from_handle(&handle, 5), None, "the bus restarted");
         assert_eq!(Node::from_handle(&handle, 4), Some(node));
         assert_eq!(Node::from_handle(&Handle("nonsense".into()), 4), None);

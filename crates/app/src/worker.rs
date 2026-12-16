@@ -330,13 +330,18 @@ impl Worker {
             self.close_session();
             let desktop = self.desktop.take().ok_or("no desktop")?;
             let brain = self.brain.as_ref().ok_or("no brain")?;
-            self.session = Some(Session::open(
+            let session = Session::open(
                 cfg,
-                brain.connect()?,
+                brain.connect(&self.abort)?,
                 desktop,
                 self.abort.clone(),
                 OPEN_LIMIT,
-            )?);
+            )?;
+            if let Err(e) = brain.check(&session.works_with) {
+                self.desktop = Some(session.into_desktop());
+                return Err(e);
+            }
+            self.session = Some(session);
         }
         let session = self.session.as_mut().ok_or("no session")?;
         let drives = task.mode == Mode::Drive;

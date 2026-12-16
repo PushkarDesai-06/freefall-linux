@@ -7,7 +7,7 @@ use crate::desktop::{Rect, WindowId};
 use crate::lines::{Button, Line};
 
 /// What the pixels of one sent frame stand for.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Mapping {
     /// The area shown, in desktop points.
     pub region: Rect,

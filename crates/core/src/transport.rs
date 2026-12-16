@@ -1,7 +1,9 @@
 //! The WebSocket to the brain, and an in-memory pair for tests.
 
 use std::io::ErrorKind;
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
@@ -26,6 +28,8 @@ pub trait Transport {
 
 pub struct WsTransport {
     ws: WebSocket<TcpStream>,
+    /// This end hung up.
+    left: Arc<AtomicBool>,
 }
 
 impl WsTransport {
@@ -50,7 +54,23 @@ impl WsTransport {
         request.headers_mut().insert("Authorization", auth);
         let (ws, _) = tungstenite::client::client(request, stream)
             .map_err(|e| format!("handshake failed: {e}"))?;
-        Ok(WsTransport { ws })
+        Ok(WsTransport {
+            ws,
+            left: Arc::default(),
+        })
+    }
+
+    /// For noticing in the middle of a long step that the brain is gone: the
+    /// connection, and whether it was this end that closed it.
+    pub fn line(&self) -> std::io::Result<(TcpStream, Arc<AtomicBool>)> {
+        Ok((self.ws.get_ref().try_clone()?, self.left.clone()))
+    }
+}
+
+impl Drop for WsTransport {
+    fn drop(&mut self) {
+        self.left.store(true, Ordering::SeqCst);
+        self.ws.get_ref().shutdown(Shutdown::Both).ok();
     }
 }
 

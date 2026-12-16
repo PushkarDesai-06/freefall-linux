@@ -103,6 +103,17 @@ pub struct Spot {
     pub covered: bool,
 }
 
+/// Where a button that is down may be let go.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum LetGo {
+    #[default]
+    Anywhere,
+    /// Only when the pointer is still over this.
+    Over(f64, f64, Spot),
+    /// Not where the pointer is now.
+    Back,
+}
+
 /// What has to be true still at the moment input goes out.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Guard {
@@ -110,6 +121,9 @@ pub struct Guard {
     pub typing_in: Option<Process>,
     /// A button press or the wheel at this place must reach this.
     pub aimed_at: Option<(f64, f64, Spot)>,
+    /// When it may not be let go, the pointer returns to where the button
+    /// went down, so that nothing is dropped on a stranger.
+    pub let_go: LetGo,
 }
 
 /// Errors are the codes in `x-client-errors` of the protocol file, optionally
@@ -127,7 +141,7 @@ pub trait Desktop {
     fn wait_for_turn(&mut self) -> Result<(), String> {
         Ok(())
     }
-    fn spot(&mut self, x: f64, y: f64) -> Spot;
+    fn spot(&mut self, x: f64, y: f64) -> Result<Spot, String>;
     /// Topmost first.
     fn windows(&mut self) -> Vec<Window>;
     fn active(&mut self) -> Option<WindowId>;
@@ -142,7 +156,8 @@ pub trait Desktop {
 
     /// The elements of one process in one window, controls first.
     fn elements(&mut self, window: &Window) -> Result<Vec<Element>, String>;
-    /// The element a click at this place would reach.
+    /// The element a click at this place would reach. An error that starts with
+    /// `stale_target` means that there may be one but it could not be read.
     fn element_at(&mut self, window: &Window, x: f64, y: f64) -> Result<Option<Element>, String>;
     /// The element as it is now, or None when it is gone.
     fn reread(&mut self, window: &Window, handle: &Handle) -> Result<Option<Element>, String>;

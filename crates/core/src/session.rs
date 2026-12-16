@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::abort::{Abort, INTERRUPTED, StopReason};
 use crate::desktop::{
-    Desktop, Element, ElementAction, Guard, Handle, Process, Rect, Spot, Window, WindowId,
+    Desktop, Element, ElementAction, Guard, Handle, LetGo, Process, Rect, Spot, Window, WindowId,
 };
 use crate::lines::{self, Line, Shape};
 use crate::media;
@@ -110,20 +110,35 @@ enum Approval {
 struct Seen {
     window: WindowId,
     handle: Handle,
+    role: &'static str,
     name: String,
+    description: String,
 }
 
 impl Seen {
     fn of(window: &Window, element: &Element) -> Seen {
-        let name = if element.name.is_empty() {
-            &element.description
-        } else {
-            &element.name
-        };
         Seen {
             window: window.id,
             handle: element.handle.clone(),
-            name: name.clone(),
+            role: element.role,
+            name: element.name.clone(),
+            description: element.description.clone(),
+        }
+    }
+
+    /// Something is there, but the app would not say what.
+    fn unreadable(window: &Window) -> Seen {
+        Seen::of(window, &Element::default())
+    }
+
+    fn question(&self) -> String {
+        let name = words::short(&self.name);
+        let description = words::short(&self.description);
+        match (name.is_empty(), description.is_empty()) {
+            (true, true) => "click something without a name".into(),
+            (true, false) => format!("press “{description}”"),
+            (false, false) if description != name => format!("press “{name}” ({description})"),
+            _ => format!("press “{name}”"),
         }
     }
 }
@@ -152,6 +167,8 @@ pub struct Session<T: Transport, D: Desktop> {
     started: Instant,
     serial: u64,
     session: Option<String>,
+    /// The model and the checker the brain says it works with.
+    pub works_with: (String, String),
     seq: u32,
     frames: VecDeque<(u32, Mapping)>,
     last_jpeg: Vec<u8>,
@@ -200,6 +217,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             started: now,
             serial: 0,
             session: None,
+            works_with: Default::default(),
             seq: 0,
             frames: VecDeque::new(),
             last_jpeg: Vec::new(),
@@ -515,7 +533,13 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             Some(Incoming::Text(t)) => t,
         };
         match BrainEvent::parse(&text)? {
-            BrainEvent::SessionCreated(c) => self.session = Some(c.session),
+            BrainEvent::SessionCreated(c) => {
+                self.session = Some(c.session);
+                self.works_with = (
+                    c.provider.unwrap_or_default(),
+                    c.decider.unwrap_or_default(),
+                );
+            }
             BrainEvent::Label(l) => self.label(l.label),
             BrainEvent::Commands(c) => {
                 self.queue.extend(c.cmds);
@@ -531,6 +555,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
                         },
                     );
                 }
+                self.free_the_hands()?;
                 let (question, about) = self.question(&r.summary);
                 self.updates.push(Update::Ask {
                     id: r.confirm_id.clone(),
@@ -557,12 +582,21 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         Ok(())
     }
 
+    /// The user answers with the mouse. What the agent held down would turn
+    /// that click into something else.
+    fn free_the_hands(&mut self) -> Result<(), String> {
+        if self.desktop.release_all().is_empty() {
+            return Ok(());
+        }
+        self.send_state()
+    }
+
     /// What the user is asked, with the name of what a click would hit.
     fn question(&mut self, summary: &str) -> (String, Approval) {
         let (line, note) = words::split_note(summary);
         let parsed = lines::parse(line);
         if parsed.as_ref().is_ok_and(|l| l.element().is_some()) {
-            let question = words::describe(line, words::quoted(note));
+            let question = words::describe_fully(line, words::quoted(note));
             return (question, Approval::Numbered);
         }
         let place = match parsed {
@@ -570,12 +604,10 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             _ => None,
         };
         let hit = place.and_then(|(x, y)| self.under(x, y));
-        let question = match hit.as_ref().filter(|hit| !hit.name.is_empty()) {
-            Some(hit) => format!("press “{}”", words::short(&hit.name)),
-            None if place.is_some() => {
-                format!("{} something without a name", words::describe(line, None))
-            }
-            None => words::describe(line, None),
+        let question = match &hit {
+            Some(hit) => hit.question(),
+            None if place.is_some() => "click something without a name".into(),
+            None => words::describe_fully(line, None),
         };
         (question, Approval::Seen(hit))
     }
@@ -587,8 +619,11 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         let window = self
             .window_at(&mapping, x, y)
             .filter(|w| self.cfg.scope.allows(w))?;
-        let element = self.desktop.element_at(&window, x, y).ok()??;
-        Some(Seen::of(&window, &element))
+        match self.desktop.element_at(&window, x, y) {
+            Ok(element) => Some(Seen::of(&window, &element?)),
+            Err(e) if unread(&e) => Some(Seen::unreadable(&window)),
+            Err(_) => None,
+        }
     }
 
     fn label(&mut self, label: String) {
@@ -929,7 +964,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             }
             Line::Show(shape) => {
                 let map = self.mapping(c)?;
-                let at = |x, y| map.to_desktop(x, y);
+                let mut at = |x, y| self.locate(&map, x, y);
                 let ink = match shape {
                     Shape::Point { x, y, label } => {
                         at(x, y).map(|(x, y)| Ink::Point { x, y, label })?
@@ -988,16 +1023,21 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             .find(|(s, _)| *s == seq)
             .map(|(_, m)| m.clone())
             .ok_or("no_frame_mapping")?;
-        if let Some(shown) = &mapping.windows {
-            let windows = self.desktop.windows();
-            let in_place = |(id, rect): &(WindowId, Rect)| {
-                windows.iter().any(|w| w.id == *id && w.rect == *rect)
-            };
-            if !shown.iter().all(in_place) {
-                return Err("stale_target: the window moved".into());
-            }
-        }
         Ok(mapping)
+    }
+
+    /// A place in the frame, on the desktop. The window the model saw there
+    /// must not have moved since.
+    fn locate(&mut self, mapping: &Mapping, x: i64, y: i64) -> Result<(f64, f64), String> {
+        let (x, y) = mapping.to_desktop(x, y)?;
+        let shown = mapping.windows.as_ref();
+        let shown = shown.and_then(|shown| shown.iter().find(|(_, r)| r.contains(x, y)));
+        if let Some((id, rect)) = shown
+            && !(self.desktop.windows().iter()).any(|w| w.id == *id && w.rect == *rect)
+        {
+            return Err("stale_target: the window moved".into());
+        }
+        Ok((x, y))
     }
 
     fn rehearse(&mut self, c: &WireCommand, line: &Line) -> Result<Outcome, String> {
@@ -1197,19 +1237,24 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             None if risk::is_risky(element) => {}
             None => return Ok(None),
         }
+        self.ask_about(c, about).map(Some)
+    }
+
+    fn ask_about(&mut self, c: &WireCommand, about: Seen) -> Result<Outcome, String> {
+        self.free_the_hands()?;
         let id = format!("local-{}", c.cmd_id);
         self.updates.push(Update::Ask {
             id: id.clone(),
-            question: format!("press “{}”", words::short(&about.name)),
+            question: about.question(),
             seconds: LOCAL_ASK.as_secs_f64(),
         });
         self.desktop.user_turn(true);
-        Ok(Some(Outcome::Later(Pending::Ask {
+        Ok(Outcome::Later(Pending::Ask {
             id,
             command: c.clone(),
             about,
             until: Instant::now() + LOCAL_ASK,
-        })))
+        }))
     }
 
     fn act_in_background(&mut self, c: &WireCommand, line: &Line) -> Result<Outcome, String> {
@@ -1226,7 +1271,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
                 count: 1,
             } => {
                 let mapping = self.mapping(c)?;
-                let (x, y) = mapping.to_desktop(*x, *y)?;
+                let (x, y) = self.locate(&mapping, *x, *y)?;
                 let window = self.target_window(&mapping, x, y)?;
                 let Some(element) = self.desktop.element_at(&window, x, y)? else {
                     return Err(self.nothing_at(&window));
@@ -1241,7 +1286,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             }
             Line::Scroll { x, y, dx, dy } => {
                 let mapping = self.mapping(c)?;
-                let (x, y) = mapping.to_desktop(*x, *y)?;
+                let (x, y) = self.locate(&mapping, *x, *y)?;
                 let window = self.target_window(&mapping, x, y)?;
                 self.show_agent(line, &mapping);
                 let (key, amount, page) = match (dx.abs() > dy.abs(), *dx, *dy) {
@@ -1318,8 +1363,6 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             self.desktop.release_all();
             return Ok(via("virtual-input"));
         }
-        let mapping = self.mapping(c)?;
-        let events = plan::plan(line, &mapping)?;
         let places: Vec<(i64, i64)> = match line {
             Line::Move { x, y } | Line::Click { x, y, .. } | Line::Scroll { x, y, .. } => {
                 vec![(*x, *y)]
@@ -1327,13 +1370,25 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             Line::Drag { x1, y1, x2, y2 } => vec![(*x1, *y1), (*x2, *y2)],
             _ => vec![],
         };
+        // Keys do not depend on where things were in the picture.
+        let mapping = if places.is_empty() {
+            Mapping::default()
+        } else {
+            self.mapping(c)?
+        };
+        let events = plan::plan(line, &mapping)?;
         let mut spots = Vec::new();
         for (x, y) in &places {
-            let (x, y) = mapping.to_desktop(*x, *y)?;
+            let (x, y) = self.locate(&mapping, *x, *y)?;
             spots.push((x, y, self.drive_target(x, y)?));
         }
+        let mut spots = spots.into_iter();
         let mut guard = Guard {
-            aimed_at: spots.into_iter().next(),
+            aimed_at: spots.next(),
+            let_go: match spots.next() {
+                Some((x, y, spot)) => LetGo::Over(x, y, spot),
+                None => LetGo::Anywhere,
+            },
             ..Default::default()
         };
         match line {
@@ -1352,6 +1407,13 @@ impl<T: Transport, D: Desktop> Session<T, D> {
                     return Ok(ask);
                 }
                 guard.aimed_at = Some((x, y, spot));
+            }
+            Line::ReleaseMouse { .. } => {
+                let (x, y) = self.desktop.pointer().ok_or("input_failed: no pointer")?;
+                guard.let_go = match self.drive_target(x, y) {
+                    Ok(spot) => LetGo::Over(x, y, spot),
+                    Err(_) => LetGo::Back,
+                };
             }
             Line::Press { keys } => guard.typing_in = self.check_keyboard(keys)?,
             Line::Hold { key } => {
@@ -1376,10 +1438,22 @@ impl<T: Transport, D: Desktop> Session<T, D> {
     ) -> Result<Option<Outcome>, String> {
         let window = self.window(spot.window.map(|(id, _)| id));
         let element = match &window {
-            // Apps without accessibility still work through the picture.
-            Some(window) => self.desktop.element_at(window, x, y).unwrap_or_default(),
+            Some(window) => match self.desktop.element_at(window, x, y) {
+                Err(e) if unread(&e) => {
+                    let about = Seen::unreadable(window);
+                    let agreed = matches!(self.approved.get(&c.cmd_id),
+                        Some(Approval::Seen(Some(seen))) if *seen == about);
+                    if agreed || !self.cfg.confirmations {
+                        return Ok(None);
+                    }
+                    return self.ask_about(c, about).map(Some);
+                }
+                // Apps without accessibility still work through the picture.
+                found => found.unwrap_or_default(),
+            },
             None => None,
         };
+        self.abort.check()?;
         match (window, element) {
             (Some(window), Some(element)) => self.ask_first(c, &window, &element),
             _ => match self.approved.get(&c.cmd_id) {
@@ -1395,7 +1469,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         if self.desktop.own_panels().iter().any(|p| p.contains(x, y)) {
             return Err("own_window".into());
         }
-        let spot = self.desktop.spot(x, y);
+        let spot = self.desktop.spot(x, y)?;
         if let Some((process, _)) = self.cfg.scope.app()
             && (spot.covered || spot.window.is_none_or(|(_, owner)| owner != process))
         {
@@ -1450,6 +1524,11 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         }
         Ok(window.map(|w| w.process))
     }
+}
+
+/// Was there perhaps an element that the app did not tell about in time?
+fn unread(error: &str) -> bool {
+    error.starts_with("stale_target")
 }
 
 /// "chrome" names "Google Chrome".
