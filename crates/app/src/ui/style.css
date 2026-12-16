@@ -60,3 +60,5 @@ window.freefall { background: transparent; }
 .card .notice { background-color: #23262E; border-radius: 12px; padding: 10px 12px; }
 .card .notice.asking { border: 1px solid #F2A600; }
 .card scrolledwindow, .card viewport, .card .log { background-color: transparent; border: none; }
+
+.card .choosing:disabled { opacity: 0.4; }

@@ -17,6 +17,7 @@ pub struct State {
     pub windows: Vec<Window>,
     pub active: Option<WindowId>,
     pub elements: Vec<Element>,
+    pub focused: Option<Handle>,
     pub panels: Vec<Rect>,
     pub gone: Vec<Process>,
     pub lost_pointer: bool,
@@ -148,6 +149,14 @@ impl Desktop for FakeDesktop {
             .iter()
             .find(|e| e.rect.contains(x, y))
             .cloned())
+    }
+    fn focused(&mut self, window: &Window) -> Result<Option<Element>, String> {
+        let s = self.state.borrow();
+        if s.active != Some(window.id) {
+            return Err("focus_unknown".into());
+        }
+        let has_it = |e: &&Element| Some(&e.handle) == s.focused.as_ref();
+        Ok(s.elements.iter().find(has_it).cloned())
     }
     fn reread(&mut self, _window: &Window, handle: &Handle) -> Result<Option<Element>, String> {
         Ok(self

@@ -484,6 +484,9 @@ impl Access {
             level = next;
             depth += 1;
         }
+        if !level.is_empty() {
+            self.cut_short.set(true);
+        }
         seen
     }
 
@@ -680,6 +683,9 @@ impl Access {
             };
             let (x, y) = (x - frame.dx, y - frame.dy);
             let seen = access.walk(frame.node.clone(), pid, Some((x, y))).await;
+            if access.cut_short.get() {
+                return Err("stale_target: the app has too much to look through".into());
+            }
             let here = (0..seen.len()).filter(|i| seen[*i].rect.contains(x, y));
             let mut at = here.max_by_key(|i| (seen[*i].depth, *i));
             while let Some(i) = at {
@@ -696,9 +702,6 @@ impl Access {
                     return Ok(Some(access.describe(one, pid, &frame).await));
                 }
                 at = one.parent;
-            }
-            if access.cut_short.get() {
-                return Err("stale_target: the app has too much to look through".into());
             }
             Ok(None)
         })
@@ -783,8 +786,9 @@ impl Access {
     }
 
     /// The first selection of a field: where it starts and ends.
-    pub fn selection(&mut self, handle: &Handle) -> Option<(i32, i32)> {
-        wait(async {
+    pub fn selection(&mut self, handle: &Handle) -> Result<Option<(i32, i32)>, String> {
+        self.unheard.set(false);
+        let found = wait(async {
             let node = Node::from_handle(handle, self.connection)?;
             let count: i32 = self.call(&node, "Text", "GetNSelections").await?;
             if count < 1 {
@@ -794,7 +798,11 @@ impl Access {
                 .call_with::<_, (i32, i32)>(&node, "Text", "GetSelection", &0i32)
                 .await?;
             (start < end).then_some((start, end))
-        })
+        });
+        if self.unheard.get() {
+            return Err("stale_target: the app does not answer".into());
+        }
+        Ok(found)
     }
 
     /// Insert at the cursor of a field, or instead of what is `selected`, as
@@ -833,7 +841,14 @@ impl Access {
             };
             let caret = match selected {
                 Some((start, _)) => start,
-                None => self.heard(caret).await.unwrap_or(0).max(0),
+                None => {
+                    self.unheard.set(false);
+                    let caret = self.heard(caret).await.unwrap_or(0).max(0);
+                    if self.unheard.get() {
+                        return Inserted::Unknown;
+                    }
+                    caret
+                }
             };
             let length = text.chars().count() as i32;
             if self.abort.check().is_err() {
@@ -867,6 +882,26 @@ impl Access {
             Ok(field.map(|s| s.node.handle(access.connection, &frame.node)))
         });
         found.ok().flatten()
+    }
+
+    /// What has the keyboard focus inside a window.
+    pub fn focused(&mut self, window: &Window) -> Result<Option<Element>, String> {
+        let pid = window.process.pid;
+        self.looking_closely(async |access| {
+            let Some(frame) = access.find_frame(window).await.transpose()? else {
+                return Ok(None);
+            };
+            let seen = access.walk(frame.node.clone(), pid, None).await;
+            let focused =
+                |s: &&Seen| s.states.has(States::FOCUSED) && role(s.role_number) != "window";
+            if let Some(one) = seen.iter().rev().find(focused) {
+                return Ok(Some(access.describe(one, pid, &frame).await));
+            }
+            if access.cut_short.get() || access.active != Some(window.id) {
+                return Err("focus_unknown".into());
+            }
+            Ok(None)
+        })
     }
 
     /// Is this a field where Enter starts a new line?

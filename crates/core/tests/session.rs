@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use freefall_core::abort::{Abort, StopReason};
-use freefall_core::desktop::{Process, Rect, WindowId};
+use freefall_core::desktop::{Handle, Process, Rect, WindowId};
 use freefall_core::fakes::{FakeDesktop, State, element, window};
 use freefall_core::privacy::Scope;
 use freefall_core::protocol::Mode;
@@ -907,4 +907,74 @@ fn an_unknown_pointer_is_not_the_corner() {
     let sent = t.sent();
     let (_, state) = sent.iter().find(|(k, _)| k == "client.state").unwrap();
     assert_eq!(state["pointer"], Value::Null);
+}
+
+#[test]
+fn keys_that_press_the_focused_button_ask() {
+    for (mode, key) in [(Mode::Background, "space"), (Mode::Drive, "return")] {
+        let mut t = Test::started(mode, screen());
+        t.state.borrow_mut().focused = Some(Handle("body".into()));
+        assert!(t.line(&format!("press {key}")).is_ok(), "a field");
+        t.state.borrow_mut().focused = Some(Handle("save".into()));
+        assert!(t.line(&format!("press {key}")).is_ok(), "harmless");
+        t.state.borrow_mut().focused = Some(Handle("send".into()));
+        t.log();
+        t.send_line(&format!("press {key}"), None);
+        assert_eq!(t.result(), None);
+        assert!(
+            matches!(t.seen.last(), Some(Update::Ask { question, .. }) if question == "press “Send”")
+        );
+        assert!(t.log().is_empty());
+        t.session.answer("local-c3", true).unwrap();
+        assert!(t.result().unwrap().is_ok());
+    }
+}
+
+#[test]
+fn out_of_sight_the_focus_is_what_the_agent_made_it() {
+    let mut t = Test::started(Mode::Background, screen());
+    t.state.borrow_mut().active = Some(WindowId(2));
+    assert!(t.line("press return").is_ok());
+    assert!(t.line("press tab").is_ok());
+    t.send_line("press space", None);
+    assert_eq!(t.result(), None, "Tab may have gone anywhere");
+    t.session.answer("local-c3", false).unwrap();
+    assert_eq!(t.result(), Some(err("not_confirmed")));
+    assert!(t.line("click 300 300 left").is_ok());
+    assert!(t.line("press return").is_ok(), "in the field again");
+}
+
+#[test]
+fn held_keys_are_taken_up_again_after_the_question() {
+    let mut t = Test::started(Mode::Drive, screen());
+    assert!(t.line("hold ctrl").is_ok());
+    t.log();
+    t.send_line("click 250 120 left", None);
+    assert_eq!(t.result(), None);
+    assert!(t.state.borrow().held.is_empty());
+    t.session.answer("local-c2", true).unwrap();
+    assert_eq!(t.result(), Some(Ok("virtual-input".into())));
+    let log = t.log();
+    let place = |what: &str| log.iter().position(|l| l.contains(what)).unwrap();
+    assert!(place("ctrl down") < place("button down"), "{log:?}");
+    assert_eq!(t.state.borrow().held, ["ctrl"]);
+}
+
+#[test]
+fn another_window_with_the_same_address_gets_no_keys() {
+    let mut t = Test::started(Mode::Background, screen());
+    t.state.borrow_mut().windows[0] = window(1, 30, "Chat", RECT);
+    assert_eq!(t.line("type \"hello\""), err("stale_target"));
+    assert!(t.log().is_empty());
+}
+
+#[test]
+fn background_does_not_press_under_a_dialog() {
+    let mut t = Test::started(Mode::Background, notes_only());
+    let other = window(8, 80, "Chat", RECT);
+    t.state.borrow_mut().windows.insert(0, other);
+    assert!(t.line("click 40 40 left").is_ok(), "another app in front");
+    let dialog = window(9, 10, "Notes", RECT);
+    t.state.borrow_mut().windows.insert(0, dialog);
+    assert_eq!(t.line("click 40 40 left"), err("stale_target"));
 }

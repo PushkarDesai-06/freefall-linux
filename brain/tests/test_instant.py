@@ -236,3 +236,11 @@ def test_unmatched_text_goes_to_the_model(monkeypatch):
 
     asyncio.run(run())
     assert built == [1]
+
+
+def test_typed_text_arrives_to_the_letter():
+    for text in ("it’s “late”.", 'say "hi" to l’été', "plain"):
+        intent = instant.match(f'type "{text}"')
+        (line,) = instant.plan(intent, 100, 100)
+        assert parse_line(line).args["text"] == text
+    assert parse_line("type “it’s”").args["text"] == "it's"

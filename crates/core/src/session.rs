@@ -180,7 +180,10 @@ pub struct Session<T: Transport, D: Desktop> {
     task: Option<Value>,
     outcome: Option<(bool, String)>,
     /// The window keys go to in Background mode.
-    aim: Option<WindowId>,
+    aim: Option<(WindowId, Process)>,
+    /// What the agent itself gave the focus, and whether Tab moved it since.
+    focus: Option<(WindowId, Handle)>,
+    tabbed: bool,
     opened: Option<(WindowId, String)>,
     queue: VecDeque<WireCommand>,
     pending: Option<Pending>,
@@ -188,6 +191,8 @@ pub struct Session<T: Transport, D: Desktop> {
     approved: HashMap<String, Approval>,
     /// What the last step had to let go of because it failed.
     released: Vec<String>,
+    /// What was held when a step had to ask first, by the step's id.
+    put_down: HashMap<String, Vec<String>>,
     last_error: Option<String>,
     updates: Vec<Update>,
 }
@@ -227,12 +232,15 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             task: None,
             outcome: None,
             aim: None,
+            focus: None,
+            tabbed: false,
             opened: None,
             queue: VecDeque::new(),
             pending: None,
             open_asks: Vec::new(),
             approved: HashMap::new(),
             released: Vec::new(),
+            put_down: HashMap::new(),
             last_error: None,
             updates: Vec::new(),
         };
@@ -330,10 +338,13 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         self.last_error = None;
         self.capture_failing = None;
         self.desktop.new_task();
-        self.aim = self.starting_window();
+        self.put_down.clear();
+        (self.focus, self.tabbed) = (None, false);
+        let first = self.starting_window();
+        self.aim_at(first.as_ref());
         if self.cfg.mode == Mode::Drive
             && self.cfg.scope.app().is_some()
-            && let Some(window) = self.window(self.aim)
+            && let Some(window) = first
         {
             self.desktop.wait_for_turn()?;
             self.desktop.focus(&window)?;
@@ -348,7 +359,17 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
-    fn starting_window(&mut self) -> Option<WindowId> {
+    fn aim_at(&mut self, window: Option<&Window>) {
+        self.aim = window.map(|w| (w.id, w.process));
+    }
+
+    /// The window worked in. Another one may have its address by now.
+    fn aimed(&mut self) -> Option<Window> {
+        let (id, process) = self.aim?;
+        self.window(Some(id)).filter(|w| w.process == process)
+    }
+
+    fn starting_window(&mut self) -> Option<Window> {
         let active = self.desktop.active();
         let windows = self.desktop.windows();
         let allowed = |w: &&Window| self.cfg.scope.allows(w);
@@ -359,11 +380,11 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         let fallback = || match &self.cfg.scope {
             Scope::App { process, .. } => {
                 let (group, _) = privacy::app_windows(&windows, *process, None)?;
-                group.first().map(|w| w.id)
+                group.into_iter().next()
             }
             Scope::Screen { .. } => None,
         };
-        active.map(|w| w.id).or_else(fallback)
+        active.cloned().or_else(fallback)
     }
 
     pub fn answer(&mut self, ask: &str, approved: bool) -> Result<(), String> {
@@ -547,7 +568,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
                         },
                     );
                 }
-                self.free_the_hands()?;
+                self.free_the_hands(r.cmd_id.as_deref())?;
                 let (question, about) = self.question(&r.summary, r.element.as_ref());
                 self.updates.push(Update::Ask {
                     id: r.confirm_id.clone(),
@@ -576,9 +597,13 @@ impl<T: Transport, D: Desktop> Session<T, D> {
 
     /// The user answers with the mouse. What the agent held down would turn
     /// that click into something else.
-    fn free_the_hands(&mut self) -> Result<(), String> {
-        if self.desktop.release_all().is_empty() {
+    fn free_the_hands(&mut self, for_step: Option<&str>) -> Result<(), String> {
+        let held = self.desktop.release_all();
+        if held.is_empty() {
             return Ok(());
+        }
+        if let Some(id) = for_step {
+            self.put_down.insert(id.into(), held);
         }
         self.send_state()
     }
@@ -624,8 +649,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             .filter(|w| self.cfg.scope.allows(w))?;
         match self.desktop.element_at(&window, x, y) {
             Ok(element) => Some(Seen::of(&window, &element?)),
-            Err(e) if unread(&e) => Some(Seen::unreadable(&window)),
-            Err(_) => None,
+            Err(_) => Some(Seen::unreadable(&window)),
         }
     }
 
@@ -667,17 +691,17 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         let windows = self.desktop.windows();
         let visible = windows.iter().filter(|w| w.visible);
         let showing = visible.map(|w| (w.id, w.rect)).collect();
+        let aim = self.aim.map(|(id, _)| id);
         let hidden_aim = || {
-            windows
-                .iter()
-                .find(|w| Some(w.id) == self.aim && !w.visible)
+            let aimed = |w: &&Window| Some((w.id, w.process)) == self.aim;
+            windows.iter().filter(aimed).find(|w| !w.visible)
         };
         let (frame, mapping, display) = match &self.cfg.scope {
             Scope::App { process, name } => {
                 if !self.desktop.running(*process) {
                     return Err(format!("{name} was closed"));
                 }
-                let (group, region) = privacy::app_windows(&windows, *process, self.aim)
+                let (group, region) = privacy::app_windows(&windows, *process, aim)
                     .ok_or_else(|| format!("{name} has no window to look at"))?;
                 let frame = self.desktop.capture_windows(&group, region)?;
                 if !self.desktop.running(*process) {
@@ -768,9 +792,10 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         let Some((_, mapping)) = self.frames.back().cloned() else {
             return Ok(());
         };
+        let aim = self.aim.map(|(id, _)| id);
         let shown = mapping.windows.as_ref().and_then(|w| {
             w.iter()
-                .find(|(id, _)| Some(*id) == self.aim)
+                .find(|(id, _)| Some(*id) == aim)
                 .or_else(|| w.first())
                 .map(|(id, _)| *id)
         });
@@ -838,12 +863,13 @@ impl<T: Transport, D: Desktop> Session<T, D> {
     /// The app the work is happening in, as the brain should know it. With
     /// "one app only" on, no other app's name is ever sent.
     fn frontmost(&mut self) -> Option<String> {
-        let id = if self.cfg.mode == Mode::Background {
-            self.aim
+        let window = if self.cfg.mode == Mode::Background {
+            self.aimed()
         } else {
-            self.desktop.active()
+            let active = self.desktop.active();
+            self.window(active)
         };
-        let window = self.window(id).filter(|w| self.cfg.scope.allows(w))?;
+        let window = window.filter(|w| self.cfg.scope.allows(w))?;
         if let Some((_, name)) = self.cfg.scope.app() {
             return Some(name.to_string());
         }
@@ -1107,7 +1133,8 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         }
         self.released.clear();
         let turn = self.desktop.wait_for_turn();
-        let result = turn.and_then(|()| match line {
+        let ready = turn.and_then(|()| self.take_up(c));
+        let result = ready.and_then(|()| match line {
             Line::Open { name } => self.open_app(name),
             line if line.element().is_some() => self.act_on_element(c, line),
             line => self.drive(c, line),
@@ -1119,6 +1146,18 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         result
     }
 
+    /// Takes up again what was held when this step had to ask.
+    fn take_up(&mut self, c: &WireCommand) -> Result<(), String> {
+        let keys = self.put_down.remove(&c.cmd_id).unwrap_or_default();
+        if keys.iter().any(|k| k.starts_with("mouse ")) {
+            return Err("stale_target: the drag was called off to ask the user".into());
+        }
+        for key in keys {
+            self.drive(c, &Line::Hold { key })?;
+        }
+        Ok(())
+    }
+
     fn open_app(&mut self, name: &str) -> Result<Outcome, String> {
         let drive = self.cfg.mode == Mode::Drive;
         if let Some((process, target)) = self.cfg.scope.app() {
@@ -1126,9 +1165,10 @@ impl<T: Transport, D: Desktop> Session<T, D> {
                 return Err("off_target_app".into());
             }
             let windows = self.desktop.windows();
+            let aim = self.aim.map(|(id, _)| id);
             let (group, _) =
-                privacy::app_windows(&windows, process, self.aim).ok_or("open_not_found")?;
-            self.aim = Some(group[0].id);
+                privacy::app_windows(&windows, process, aim).ok_or("open_not_found")?;
+            self.aim_at(group.first());
             if drive {
                 self.desktop.focus(&group[0])?;
             }
@@ -1136,7 +1176,8 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         }
         let opened = self.desktop.open(name, drive)?;
         if let Some(id) = opened.window {
-            self.aim = Some(id);
+            let window = self.window(Some(id));
+            self.aim_at(window.as_ref());
             self.opened = Some((id, name.to_string()));
         }
         Ok(via("launch"))
@@ -1214,7 +1255,10 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         let r = element.rect;
         self.mark(r.x + r.w / 2.0, r.y + r.h / 2.0);
         let how = self.desktop.act(window, element, action)?;
-        self.aim = Some(window.id);
+        self.aim_at(Some(window));
+        let has_focus = *action != ElementAction::Press;
+        self.focus = has_focus.then(|| (window.id, element.handle.clone()));
+        self.tabbed = false;
         Ok(Outcome::Done(
             json!({ "via": how, "element": { "role": element.role, "title": element.name } }),
         ))
@@ -1257,7 +1301,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
     }
 
     fn ask_about(&mut self, c: &WireCommand, about: Seen) -> Result<Outcome, String> {
-        self.free_the_hands()?;
+        self.free_the_hands(Some(&c.cmd_id))?;
         let id = format!("local-{}", c.cmd_id);
         self.updates.push(Update::Ask {
             id: id.clone(),
@@ -1327,10 +1371,20 @@ impl<T: Transport, D: Desktop> Session<T, D> {
                     return Err("blocked_shortcut".into());
                 }
                 let window = self.typing_window()?;
-                self.desktop.press_in(&window, keys, 1).map(via)
+                if let Some(ask) = self.ask_for_keys(c, &window, keys)? {
+                    return Ok(ask);
+                }
+                let how = self.desktop.press_in(&window, keys, 1)?;
+                self.keys_went_out(keys);
+                Ok(via(how))
             }
             Line::Type { text } => {
                 let window = self.typing_window()?;
+                if text.trim().is_empty()
+                    && let Some(ask) = self.ask_for_keys(c, &window, &["space".into()])?
+                {
+                    return Ok(ask);
+                }
                 self.desktop.type_in(&window, text).map(via)
             }
             Line::ReleaseAll | Line::Release { .. } | Line::ReleaseMouse { .. } => Ok(via("noop")),
@@ -1357,7 +1411,20 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             return Err("own_window".into());
         }
         let window = self.window_at(mapping, x, y);
-        Self::still_on_top(mapping, x, y, window.as_ref().map(|w| w.id))?;
+        let on_top = match (&window, self.cfg.scope.app()) {
+            // A dialog of the same app. Other apps may well be in front.
+            (Some(shown), Some(_)) => {
+                let beside = |w: &&Window| {
+                    (w.process, w.workspace, w.display)
+                        == (shown.process, shown.workspace, shown.display)
+                };
+                let windows = self.desktop.windows();
+                let mut here = windows.iter().filter(beside);
+                here.find(|w| w.rect.contains(x, y)).map(|w| w.id)
+            }
+            _ => window.as_ref().map(|w| w.id),
+        };
+        Self::still_on_top(mapping, x, y, on_top)?;
         let window = window.ok_or("no_element_here")?;
         if self.cfg.scope.allows(&window) {
             Ok(window)
@@ -1367,16 +1434,16 @@ impl<T: Transport, D: Desktop> Session<T, D> {
     }
 
     fn typing_window(&mut self) -> Result<Window, String> {
-        if let Some(window) = self.window(self.aim).filter(|w| self.cfg.scope.allows(w)) {
+        if let Some(window) = self.aimed().filter(|w| self.cfg.scope.allows(w)) {
             return Ok(window);
         }
         if self.cfg.scope.app().is_none() {
             // Whatever is in front now is what the user is working in.
             return Err("stale_target: the window worked in is gone; open or click in one".into());
         }
-        self.aim = self.starting_window();
-        self.window(self.aim)
-            .ok_or_else(|| "no_element_here: no window to type in".into())
+        let window = self.starting_window();
+        self.aim_at(window.as_ref());
+        window.ok_or_else(|| "no_element_here: no window to type in".into())
     }
 
     fn drive(&mut self, c: &WireCommand, line: &Line) -> Result<Outcome, String> {
@@ -1448,18 +1515,34 @@ impl<T: Transport, D: Desktop> Session<T, D> {
                     Err(_) => LetGo::Back,
                 };
             }
-            Line::Press { keys } => guard.typing_in = self.check_keyboard(keys)?,
+            Line::Press { keys } => {
+                guard.typing_in = self.check_keyboard(keys)?;
+                if let Some(ask) = self.ask_for_active(c, keys)? {
+                    return Ok(ask);
+                }
+            }
             Line::Hold { key } => {
                 guard.typing_in = self.check_keyboard(std::slice::from_ref(key))?
             }
             Line::Type { text } => {
                 self.check_text(text)?;
                 guard.typing_in = self.check_keyboard(&[])?;
+                if text.trim().is_empty()
+                    && let Some(ask) = self.ask_for_active(c, &["space".into()])?
+                {
+                    return Ok(ask);
+                }
             }
             _ => {}
         }
         self.show_agent(line, &mapping);
-        self.desktop.post(&events, &guard).map(via)
+        let how = self.desktop.post(&events, &guard)?;
+        match line {
+            Line::Press { keys } => self.keys_went_out(keys),
+            Line::Click { .. } => (self.focus, self.tabbed) = (None, false),
+            _ => {}
+        }
+        Ok(via(how))
     }
 
     fn ask_at(
@@ -1471,18 +1554,10 @@ impl<T: Transport, D: Desktop> Session<T, D> {
     ) -> Result<Option<Outcome>, String> {
         let window = self.window(spot.window.map(|(id, _)| id));
         let element = match &window {
+            // Apps without accessibility still work through the picture.
             Some(window) => match self.desktop.element_at(window, x, y) {
-                Err(e) if unread(&e) => {
-                    let about = Seen::unreadable(window);
-                    let agreed = matches!(self.approved.get(&c.cmd_id),
-                        Some(Some(seen)) if *seen == about);
-                    if agreed || !self.cfg.confirmations {
-                        return Ok(None);
-                    }
-                    return self.ask_about(c, about).map(Some);
-                }
-                // Apps without accessibility still work through the picture.
-                found => found.unwrap_or_default(),
+                Ok(found) => found,
+                Err(_) => return self.ask_blindly(c, window),
             },
             None => None,
         };
@@ -1493,6 +1568,67 @@ impl<T: Transport, D: Desktop> Session<T, D> {
                 Some(Some(_)) => Err("stale_target: what the user said yes to is gone".into()),
                 _ => Ok(None),
             },
+        }
+    }
+
+    /// There may be something risky, but the app does not say.
+    fn ask_blindly(&mut self, c: &WireCommand, window: &Window) -> Result<Option<Outcome>, String> {
+        self.abort.check()?;
+        let about = Seen::unreadable(window);
+        let agreed = self.approved.get(&c.cmd_id) == Some(&Some(about.clone()));
+        if agreed || !self.cfg.confirmations {
+            return Ok(None);
+        }
+        self.ask_about(c, about).map(Some)
+    }
+
+    /// Enter and Space press the button that has the focus.
+    fn ask_for_keys(
+        &mut self,
+        c: &WireCommand,
+        window: &Window,
+        keys: &[String],
+    ) -> Result<Option<Outcome>, String> {
+        let presses = |k: &String| matches!(k.as_str(), "return" | "space");
+        if !keys.iter().any(presses) || !self.cfg.confirmations {
+            return Ok(None);
+        }
+        let element = match self.desktop.focused(window) {
+            Ok(found) => found,
+            Err(e) if unread(&e) => return self.ask_blindly(c, window),
+            Err(_) => {
+                let known = self.focus.clone().filter(|(id, _)| *id == window.id);
+                match known {
+                    Some((_, handle)) => self.desktop.reread(window, &handle)?,
+                    None if self.tabbed => return self.ask_blindly(c, window),
+                    None => None,
+                }
+            }
+        };
+        self.abort.check()?;
+        match element {
+            // Text goes into a field, and what Enter sends is for the brain.
+            Some(e) if e.role != "field" => self.ask_first(c, window, &e),
+            _ => Ok(None),
+        }
+    }
+
+    fn ask_for_active(
+        &mut self,
+        c: &WireCommand,
+        keys: &[String],
+    ) -> Result<Option<Outcome>, String> {
+        let active = self.desktop.active();
+        match self.window(active) {
+            Some(window) => self.ask_for_keys(c, &window, keys),
+            None => Ok(None),
+        }
+    }
+
+    /// What these keys do to what is known about the focus.
+    fn keys_went_out(&mut self, keys: &[String]) {
+        if keys.iter().any(|k| k == "tab") {
+            (self.focus, self.tabbed) = (None, true);
         }
     }
 

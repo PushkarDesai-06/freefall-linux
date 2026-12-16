@@ -352,6 +352,10 @@ impl Desktop for Linux {
         self.access()?.element_at(window, x, y)
     }
 
+    fn focused(&mut self, window: &Window) -> Result<Option<Element>, String> {
+        self.access()?.focused(window)
+    }
+
     fn reread(&mut self, window: &Window, handle: &Handle) -> Result<Option<Element>, String> {
         self.access()?.reread(window, handle)
     }
@@ -394,7 +398,7 @@ impl Desktop for Linux {
             }
             ElementAction::Insert(text) => {
                 // Taking the focus can select everything, which nobody asked for.
-                let selected = self.access()?.selection(&element.handle);
+                let selected = self.access()?.selection(&element.handle)?;
                 let focused = self.access()?.focus(&element.handle);
                 self.field = focused.then(|| (window.id, element.clone()));
                 self.abort.check()?;
@@ -473,7 +477,7 @@ impl Desktop for Linux {
         let Some(field) = access.focused_field(window).or(last) else {
             return Err(UNTYPABLE.into());
         };
-        let selected = access.selection(&field);
+        let selected = access.selection(&field)?;
         match access.insert(&field, text, selected) {
             Inserted::Done => Ok("ax-insert"),
             Inserted::Unknown => Err(UNSURE.into()),
@@ -594,10 +598,15 @@ impl Desktop for Linux {
                     .launch(&command, focus)
                     .map_err(|e| format!("input_failed: {e}"))?;
                 let folder = path.file_name().unwrap_or_default().to_string_lossy();
-                let named = |c: &Client| c.title.to_lowercase().contains(&folder.to_lowercase());
+                let named = |c: &Client| {
+                    !folder.is_empty() && c.title.to_lowercase().contains(&folder.to_lowercase())
+                };
                 // The app set up for folders may only start the one that shows
                 // them, as Kitty's does.
-                let shows = |c: &Client| opened_by(&self.apps, &viewer, c) || named(c);
+                let program = viewer.command.split_whitespace().next().unwrap_or_default();
+                let program = Path::new(program).file_name().unwrap_or_default();
+                let started = |c: &Client| program.eq_ignore_ascii_case(&c.class);
+                let shows = |c: &Client| opened_by(&self.apps, &viewer, c) || started(c);
                 // A window it had already, now with this folder in it.
                 let turned_to_it = |c: &Client| {
                     let then = before.iter().find(|w| Some(w.id) == c.id());

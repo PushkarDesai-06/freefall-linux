@@ -319,6 +319,9 @@ impl Worker {
                     .into(),
             );
         }
+        if matches!(task.mode, Mode::Background | Mode::Drive) && task.model == "fake:demo" {
+            return Err("The Demo only plans. Pick Dry run, or a real model.".into());
+        }
         self.use_brain(&task.model)?;
         self.abort.check()?;
         let display = self.display()?;

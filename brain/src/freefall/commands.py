@@ -175,8 +175,16 @@ def _unterminated_quote(text: str) -> bool:
     return True
 
 
+def _plain_quotes(line: str) -> str:
+    """Curly quotes as plain ones, but not inside a text in plain quotes."""
+    start = line.find('"')
+    if start >= 0 and line.rstrip(" `\n").endswith('"', start + 1):
+        return line[:start].translate(_SMART) + line[start:]
+    return line.translate(_SMART)
+
+
 def _clean(line: str) -> str:
-    s = line.translate(_SMART).strip()
+    s = _plain_quotes(line).strip()
     s = _PREFIX.sub("", s, count=1)
     s = s.rstrip("`").strip()
     # click(10, 20) / click 10,20 -> click 10 20

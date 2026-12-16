@@ -48,7 +48,7 @@ def normalize_for_deny(text: str) -> str:
 
 # Deleting files for good in a file manager.
 CONFIRM_COMBOS = [{"shift", "delete"}]
-SAFE_KEYS = {"up", "down", "left", "right", "tab", "escape", "pageup", "pagedown", "home", "end", "space"}
+SAFE_KEYS = {"up", "down", "left", "right", "tab", "escape", "pageup", "pagedown", "home", "end"}
 # Navigation / clipboard / view combos that cannot send, delete or buy anything.
 SAFE_COMBOS = [
     *({"ctrl", key} for key in ("l", "t", "f", "c", "a", "z", "r", "tab", "=", "-")),

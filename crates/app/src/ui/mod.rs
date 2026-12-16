@@ -234,6 +234,7 @@ impl Ui {
         }
         self.card.add(&self.scroll);
         for part in [&self.ask, &self.choices] {
+            part.style_context().add_class("choosing");
             self.card.add(part);
         }
         self.card.add(&self.hint);
@@ -581,6 +582,8 @@ impl Ui {
         self.set_look(Look::Asking);
         self.show_notice(question, choices);
         self.waiting.set(Some(caller));
+        // The answer is about the request as it was made.
+        self.let_choose(false);
     }
 
     /// A question with buttons. Pressing any of them closes it.
@@ -620,7 +623,13 @@ impl Ui {
         self.window.resize(1, 1);
     }
 
+    fn let_choose(&self, on: bool) {
+        self.ask.set_sensitive(on);
+        self.choices.set_sensitive(on);
+    }
+
     fn close_notice(&self) {
+        self.let_choose(true);
         self.waiting.set(None);
         for part in self.notice.children() {
             self.notice.remove(&part);

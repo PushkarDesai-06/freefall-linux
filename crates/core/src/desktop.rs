@@ -159,6 +159,10 @@ pub trait Desktop {
     /// The element a click at this place would reach. An error that starts with
     /// `stale_target` means that there may be one but it could not be read.
     fn element_at(&mut self, window: &Window, x: f64, y: f64) -> Result<Option<Element>, String>;
+    /// The element that has the keyboard focus in this window, None when the app
+    /// has none or does not tell. `focus_unknown` when it should have told, as
+    /// for a window in the background.
+    fn focused(&mut self, window: &Window) -> Result<Option<Element>, String>;
     /// The element as it is now, or None when it is gone.
     fn reread(&mut self, window: &Window, handle: &Handle) -> Result<Option<Element>, String>;
     fn act(
