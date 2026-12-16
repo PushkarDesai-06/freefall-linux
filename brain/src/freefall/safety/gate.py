@@ -48,19 +48,25 @@ def normalize_for_deny(text: str) -> str:
 
 # Deleting files for good in a file manager.
 CONFIRM_COMBOS = [{"shift", "delete"}]
-SAFE_KEYS = {"up", "down", "left", "right", "tab", "escape", "pageup", "pagedown", "home", "end"}
-# Navigation / clipboard / view combos that cannot send, delete or buy anything.
+SAFE_KEYS = {"up", "down", "left", "right", "tab", "escape", "pageup", "pagedown", "home", "end", "backspace", "f5"}
+# Navigation / clipboard / editing / view combos that cannot send, delete or buy anything.
 SAFE_COMBOS = [
-    *({"ctrl", key} for key in ("l", "t", "f", "c", "a", "z", "r", "tab", "=", "-")),
+    *({"ctrl", key} for key in ("l", "t", "f", "c", "a", "z", "r", "tab", "=", "-", "v", "x", "y", "n", "k", "s", "w",
+                                 "b", "i", "u", "backspace", "left", "right", "home", "end")),
     {"shift", "tab"}, {"ctrl", "shift", "tab"}, {"ctrl", "shift", "t"}, {"ctrl", "shift", "c"},
+    {"ctrl", "shift", "v"}, {"ctrl", "shift", "z"}, {"shift", "left"}, {"shift", "right"}, {"shift", "up"},
+    {"shift", "down"}, {"shift", "home"}, {"shift", "end"},
     {"alt", "left"}, {"alt", "right"},
 ]
-CHECK_VERBS = {"click", "double", "drag", "type", "press", "el_press", "el_type", "open"}
+CHECK_VERBS = {"click", "double", "drag", "type", "press", "el_press", "el_type"}
 # Element commands are gated like the pixel commands they replace: `press #N`
 # like a click (always risk-checked, with the element's role and name in the
 # question), `type #N "..."` like type (deny rules too). `focus #N` only moves
 # keyboard focus inside the target app, like a move: no risk check.
 TEXT_VERBS = {"type", "el_type"}
+CREDENTIALS = re.compile(r"\b(password|passcode|credentials?)\b", re.I)
+# Outside a field, a letter or two can be a shortcut: "#" deletes a mail in Gmail.
+SHORTCUT_CHARS = 2
 
 
 @dataclass
@@ -130,6 +136,10 @@ class SafetyGate:
             return True  # a button press, same risk as a click
         if self.mode == "off" or cmd.verb not in CHECK_VERBS:
             return False
+        if cmd.verb in TEXT_VERBS:
+            # Typed text sends nothing until a later step does.
+            shortcut = cmd.verb == "type" and len(cmd.args["text"].strip()) <= SHORTCUT_CHARS
+            return shortcut or bool(CREDENTIALS.search(f"{cmd.args['text']} {element_text(cmd)}"))
         if cmd.verb == "press":
             keys = self.down(cmd)
             return not (keys <= SAFE_KEYS or keys in SAFE_COMBOS)
@@ -162,9 +172,13 @@ class SafetyGate:
             # The keyword heuristic cannot see the screen. With an element it
             # knows what is pressed or typed into (button "Send"), so the
             # action alone decides and "send Bob the report" does not make
-            # every element step ask. A pixel click, `press return` or plain
-            # typing says nothing about its target: then the task decides,
+            # every element step ask. A pixel click or `press return`
+            # says nothing about its target: then the task decides,
             # so a click that may hit Send or Pay in a send/pay task asks.
+            # Enter may run or send what was typed before; a click has
+            # nothing to do with it.
+            if cmd.verb != "press":
+                text = text.rsplit("\nRecent: ", 1)[0]
             answers = await self.fallback.decide([question], text=action if what else text)
             backend = backend or "local"
         ms = (time.perf_counter() - t0) * 1000

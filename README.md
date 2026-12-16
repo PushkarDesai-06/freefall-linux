@@ -64,7 +64,9 @@ fields, and what you typed go to the company of the model you chose: OpenAI for 
 Claude. Freefall asks before the first time for each. Nothing is sent while it is idle, and passwords in
 password fields are left out of the text. They can still show in a picture if the app shows them.
 
-Before a click on something like "Delete", "Send" or "Pay" it asks you first.
+Before a click on something like "Delete", "Send" or "Pay" it asks you first. "Allow whole task" answers yes to
+everything else it would ask until that task is over. To never be asked, quit Freefall and set `confirm_risky` to `false` in
+`~/.config/freefall/app.json`.
 
 ## Good to know
 

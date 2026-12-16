@@ -58,6 +58,13 @@ pub struct Task {
     pub drive_consent: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Permission {
+    No,
+    Once,
+    WholeTask,
+}
+
 pub enum Request {
     /// Start the brain ahead of the first task.
     Warm {
@@ -71,7 +78,7 @@ pub enum Request {
     },
     Answer {
         id: String,
-        yes: bool,
+        reply: Permission,
     },
     Quit,
 }
@@ -267,11 +274,15 @@ impl Worker {
                 return false;
             }
             match inbox.try_recv() {
-                Ok(Request::Answer { id, yes }) => {
+                Ok(Request::Answer { id, reply }) => {
                     let Some(session) = &mut self.session else {
                         return false;
                     };
-                    if let Err(e) = session.answer(&id, yes) {
+                    let taken = match reply {
+                        Permission::WholeTask => session.allow_all(&id),
+                        reply => session.answer(&id, reply == Permission::Once),
+                    };
+                    if let Err(e) = taken {
                         (self.emit)(Event::Update(Update::Error(e)));
                     }
                 }

@@ -17,7 +17,7 @@ use gtk_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use crate::ipc::{Answer, Call, Reply};
 use crate::linux::desktop::PANEL_NAMESPACE;
 use crate::settings::{self, MODELS, MODES, Settings};
-use crate::worker::{Event, Handle, OnlyApp, OpenApp, Request, Task};
+use crate::worker::{Event, Handle, OnlyApp, OpenApp, Permission, Request, Task};
 use overlay::Overlay;
 
 const WIDTH: i32 = 460;
@@ -78,7 +78,6 @@ pub struct Ui {
     worker: Handle,
     settings: RefCell<Settings>,
     /// Drive mode was allowed since the app started.
-    may_drive: Cell<bool>,
     caller: RefCell<Option<Answer>>,
     question: RefCell<Option<String>>,
     /// A task that waits for the user to agree: who asked for it, if it came
@@ -161,7 +160,6 @@ impl Ui {
         status.set_hexpand(true);
         let ui = Rc::new(Ui {
             worker,
-            may_drive: Cell::new(settings.drive_always),
             settings: RefCell::new(settings),
             caller: RefCell::default(),
             question: RefCell::default(),
@@ -542,28 +540,20 @@ impl Ui {
             );
             return self.ask_first(caller, &question, vec![agree]);
         }
-        if wanted.mode == Mode::Drive && !self.may_drive.get() {
+        if wanted.mode == Mode::Drive && !self.settings.borrow().drive_allowed {
             let question = "Drive mode moves your real mouse and types on your keyboard. \
-                            Touch either one, or press Esc twice, to take over.";
-            let wanted = Rc::new(RefCell::new(Some(wanted)));
-            let allow = |always: bool| {
-                let wanted = wanted.clone();
-                move |ui: &Rc<Ui>| {
-                    ui.may_drive.set(true);
-                    if always {
-                        ui.settings.borrow_mut().drive_always = true;
-                        ui.save();
-                    }
-                    if let Some(wanted) = wanted.take() {
-                        ui.submit(wanted);
-                    }
-                }
-            };
-            let choices: Vec<Choice> = vec![
-                ("Always allow", false, Box::new(allow(true))),
-                ("Allow", true, Box::new(allow(false))),
-            ];
-            return self.ask_first(caller, question, choices);
+                            Touch either one, or press Esc twice, to take over. \
+                            Freefall asks this only once.";
+            let allow: Choice = (
+                "Allow",
+                true,
+                Box::new(move |ui: &Rc<Ui>| {
+                    ui.settings.borrow_mut().drive_allowed = true;
+                    ui.save();
+                    ui.submit(wanted);
+                }),
+            );
+            return self.ask_first(caller, question, vec![allow]);
         }
         self.start(wanted);
     }
@@ -645,7 +635,7 @@ impl Ui {
             mode: wanted.mode,
             only_app: wanted.only_app,
             confirm_risky: self.settings.borrow().confirm_risky,
-            drive_consent: wanted.mode == Mode::Drive && self.may_drive.get(),
+            drive_consent: wanted.mode == Mode::Drive && self.settings.borrow().drive_allowed,
         };
         self.close_notice();
         self.overlay.clear();
@@ -811,12 +801,15 @@ impl Ui {
         self.tell_caller(format!("Waiting for you to allow: {question}"));
         self.set_look(Look::Asking);
         *self.question.borrow_mut() = Some(id.clone());
-        let answer = |yes: bool| {
+        let answer = |reply: Permission| {
             let id = id.clone();
-            Box::new(move |ui: &Rc<Ui>| ui.worker.send(Request::Answer { id, yes }))
+            Box::new(move |ui: &Rc<Ui>| ui.worker.send(Request::Answer { id, reply }))
         };
-        let choices: Vec<Choice> =
-            vec![("No", false, answer(false)), ("Allow", true, answer(true))];
+        let choices: Vec<Choice> = vec![
+            ("No", false, answer(Permission::No)),
+            ("Allow whole task", false, answer(Permission::WholeTask)),
+            ("Allow", true, answer(Permission::Once)),
+        ];
         self.show_notice(&format!("Freefall wants to {question}."), choices);
         let end = Instant::now() + Duration::from_secs_f64(seconds.clamp(0.0, 600.0));
         let ui = Rc::downgrade(self);

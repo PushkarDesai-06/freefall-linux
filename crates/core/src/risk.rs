@@ -36,6 +36,40 @@ const RISKY: [&str; 25] = [
 
 const RISKY_PAIRS: [&str; 2] = ["shut down", "power off"];
 
+/// What these do depends on what was asked before: "OK" may well delete.
+const VAGUE: [&str; 30] = [
+    "ok",
+    "okay",
+    "yes",
+    "confirm",
+    "continue",
+    "proceed",
+    "accept",
+    "agree",
+    "allow",
+    "apply",
+    "done",
+    "finish",
+    "complete",
+    "go",
+    "sure",
+    "empty",
+    "clear",
+    "reset",
+    "format",
+    "permanently",
+    "wire",
+    "tweet",
+    "share",
+    "sign",
+    "book",
+    "reserve",
+    "install",
+    "invite",
+    "password",
+    "replace",
+];
+
 /// Where one of those words is harmless.
 const ORDINARY: [&str; 3] = ["order by", "sort order", "post code"];
 
@@ -44,6 +78,21 @@ const ORDINARY: [&str; 3] = ["order by", "sort order", "post code"];
 const WORDS_OF_A_SENTENCE: usize = 6;
 
 pub fn is_risky(element: &Element) -> bool {
+    says_any(element, &RISKY)
+}
+
+/// Is it clear from its name that pressing this cannot do harm?
+pub fn is_harmless(element: &Element) -> bool {
+    if element.secret {
+        return false;
+    }
+    let named = [&element.name, &element.description]
+        .iter()
+        .any(|text| text.chars().any(char::is_alphanumeric));
+    element.role == "field" || named && !is_risky(element) && !says_any(element, &VAGUE)
+}
+
+fn says_any(element: &Element, those: &[&str]) -> bool {
     let short = matches!(
         element.role,
         "button" | "menuitem" | "checkbox" | "radio" | "combobox" | "tab"
@@ -53,10 +102,10 @@ pub fn is_risky(element: &Element) -> bool {
     } else {
         WORDS_OF_A_SENTENCE
     };
-    says_risky(&element.name, words) || says_risky(&element.description, words)
+    says(&element.name, words, those) || says(&element.description, words, those)
 }
 
-fn says_risky(name: &str, at_most: usize) -> bool {
+fn says(name: &str, at_most: usize, those: &[&str]) -> bool {
     let words: Vec<String> = name
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
@@ -67,7 +116,7 @@ fn says_risky(name: &str, at_most: usize) -> bool {
     for ordinary in ORDINARY {
         text = text.replace(&format!(" {ordinary} "), " ");
     }
-    text.split(' ').any(|w| RISKY.contains(&w))
+    text.split(' ').any(|w| those.contains(&w))
         || RISKY_PAIRS.iter().any(|p| text.contains(&format!(" {p} ")))
 }
 
@@ -99,6 +148,26 @@ mod tests {
             ..button("Ann: are we on for lunch, or shall I send a pizza", "")
         };
         assert!(!super::is_risky(&row));
+    }
+
+    #[test]
+    fn harmless_only_when_the_name_says_so() {
+        for name in ["Compose", "Reply", "Cancel", "Inbox (3)", "7"] {
+            assert!(is_harmless(&button(name, "")), "{name}");
+        }
+        for name in ["", "➤", "OK", "Yes, continue", "Send", "Empty folder"] {
+            assert!(!is_harmless(&button(name, "")), "{name}");
+        }
+        assert!(!is_harmless(&button("Next", "Pay now")));
+        let field = Element {
+            role: "field",
+            ..Default::default()
+        };
+        assert!(is_harmless(&field));
+        assert!(!is_harmless(&Element {
+            secret: true,
+            ..field
+        }));
     }
 
     #[test]

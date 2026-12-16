@@ -15,8 +15,9 @@ pub struct Settings {
     pub mode: Mode,
     /// Ask before a click on something like "Delete" or "Send".
     pub confirm_risky: bool,
-    /// The user said Drive mode need not ask once per launch.
-    pub drive_always: bool,
+    /// The user said that Drive mode may use the mouse and keyboard.
+    #[serde(alias = "drive_always")]
+    pub drive_allowed: bool,
     /// Companies the user agreed to send pictures of the screen to.
     pub agreed: Vec<String>,
 }
@@ -27,7 +28,7 @@ impl Default for Settings {
             model: MODELS[0].0.into(),
             mode: Mode::Background,
             confirm_risky: true,
-            drive_always: false,
+            drive_allowed: false,
             agreed: Vec::new(),
         }
     }

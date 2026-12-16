@@ -978,3 +978,71 @@ fn background_does_not_press_under_a_dialog() {
     t.state.borrow_mut().windows.insert(0, dialog);
     assert_eq!(t.line("click 40 40 left"), err("stale_target"));
 }
+
+fn brain_asks(t: &mut Test, n: u32, summary: &str) -> Option<bool> {
+    t.seen.clear();
+    let ask = json!({"confirm_id": format!("k{n}"), "cmd_id": format!("c{n}"), "summary": summary, "countdown_s": 60});
+    t.emit("confirm.request", ask);
+    let sent = t.pump();
+    let reply = sent.iter().find(|(kind, _)| kind == "confirm.reply");
+    let asked = t.seen.iter().any(|u| matches!(u, Update::Ask { .. }));
+    assert_ne!(reply.is_some(), asked);
+    reply.map(|(_, data)| data["approved"] == true)
+}
+
+#[test]
+fn the_user_is_not_asked_about_a_button_that_does_no_harm() {
+    for mode in [Mode::Background, Mode::Drive] {
+        let mut t = Test::started(mode, screen());
+        assert_eq!(brain_asks(&mut t, 1, "click 150 120 left"), Some(true));
+        assert!(t.line("click 150 120 left").is_ok());
+        assert_eq!(brain_asks(&mut t, 2, "click 150 120 left"), Some(true));
+        t.state.borrow_mut().elements[0].name = "Delete".into();
+        t.log();
+        t.send_line("click 150 120 left", None);
+        assert_eq!(t.result(), None, "it became something else");
+        assert!(t.log().is_empty());
+    }
+    let mut t = Test::started(Mode::Background, screen());
+    t.state.borrow_mut().elements[0].name = "OK".into();
+    assert_eq!(brain_asks(&mut t, 1, "click 150 120 left"), None);
+    assert_eq!(brain_asks(&mut t, 2, "click 600 120 left"), None);
+}
+
+#[test]
+fn enter_on_a_button_is_asked_about_once_and_by_name() {
+    let mut t = Test::started(Mode::Drive, screen());
+    t.state.borrow_mut().focused = Some(Handle("send".into()));
+    assert_eq!(brain_asks(&mut t, 1, "press return"), None);
+    assert!(
+        matches!(t.seen.last(), Some(Update::Ask { question, .. }) if question == "press “Send”")
+    );
+    t.session.answer("k1", true).unwrap();
+    assert!(t.line("press return").is_ok());
+    t.state.borrow_mut().focused = Some(Handle("body".into()));
+    assert_eq!(brain_asks(&mut t, 2, "press return"), None, "may send");
+}
+
+#[test]
+fn allowing_the_whole_task_ends_with_the_task() {
+    let mut t = Test::started(Mode::Background, screen());
+    t.send_line("click 250 120 left", None);
+    assert_eq!(t.result(), None);
+    t.session.allow_all("an old question").unwrap();
+    assert_eq!(t.result(), None);
+    t.session.allow_all("local-c1").unwrap();
+    assert_eq!(t.result(), Some(Ok("ax-press".into())));
+    assert!(t.line("click 250 120 left").is_ok());
+    assert_eq!(brain_asks(&mut t, 3, "click 250 120 left"), Some(true));
+    t.emit(
+        "task.updated",
+        json!({"task_id": 1, "state": "done", "title": "do it"}),
+    );
+    t.emit("computer.label.updated", json!({"label": "Listening"}));
+    t.pump();
+    t.session.ask("again").unwrap();
+    t.pump();
+    t.commands = 9;
+    t.send_line("click 250 120 left", None);
+    assert_eq!(t.result(), None, "a new task asks again");
+}

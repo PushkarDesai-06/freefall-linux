@@ -43,11 +43,23 @@ def test_the_decider_score_is_normalized():
 
 def test_the_offline_check_reads_the_task_when_the_line_says_nothing():
     local = SafetyGate(None)
-    for line in ('type "hello there"', "click 10 10", "press return"):
+    for line in ("click 10 10", "press return", "press ctrl+return", 'type "#"'):
         assert check(local, line, "Task: send Bob the report").action == "confirm", line
         assert check(local, line, "Task: tidy the desktop").action == "allow", line
-    for line in ('type "my password is hunter2"', 'type "pay now"', 'type "delete everything"'):
-        assert check(local, line).action == "confirm", line
+    assert check(local, 'type "my password is hunter2"').action == "confirm"
+
+
+@pytest.mark.parametrize("line", [
+    'open "Signal"', 'type "hello there"', 'type "please delete my old address"', "press ctrl+v", "press backspace",
+])
+def test_steps_that_send_nothing_do_not_ask_in_a_risky_task(line):
+    assert check(SafetyGate(None), line, "Task: send Bob the report").action == "allow"
+
+
+def test_what_was_typed_before_does_not_make_the_next_click_ask():
+    context = 'Task: write a note\nRecent: type "remember to send the post" (ok)'
+    assert check(SafetyGate(None), "click 10 10", context).action == "allow"
+    assert check(SafetyGate(None), "press return", context).action == "confirm"
 
 
 def test_confirmations_off_never_asks_but_deny_rules_hold():

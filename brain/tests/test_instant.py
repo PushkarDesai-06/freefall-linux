@@ -116,11 +116,11 @@ def test_plan_lines_parse_and_pass_through_the_gate():
     assert instant.plan(instant.match("scroll up"), 640, 400, (5, 6)) == ["scroll 5 6 0 -360"]
 
 
-def test_open_is_a_gated_command():
+def test_opening_an_app_never_asks():
     cmd = parse_line('open "Firefox"')
     assert isinstance(cmd, Command) and cmd.verb == "open" and cmd.args["text"] == "Firefox"
     assert isinstance(parse_line('open ""'), Rejected)
-    assert SafetyGate().needs_risk_check(cmd)
+    assert not SafetyGate().needs_risk_check(cmd)
     # Scrolls and the tab and zoom combos are navigation: no risk call.
     for text in ["scroll down", "next tab", "previous tab", "zoom in", "zoom out"]:
         line = instant.plan(instant.match(text), 640, 400)[0]
