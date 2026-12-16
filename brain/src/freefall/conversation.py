@@ -18,6 +18,11 @@ REFERS_BACK = re.compile(
     r"do so|another|one|retry|instead|rest|finish)\b",
     re.I,
 )
+STANDS_ALONE = re.compile(
+    r"^((and|now|then|please)\s+)*(open|close|start|play|pause|go to|scroll|search|find|show|type|click|press|write|"
+    r"read|check|turn|switch|zoom|minimi[sz]e|maximi[sz]e|save|copy|what|where|who|when|why|how|which)\b",
+    re.I,
+)
 
 
 @dataclass(frozen=True)
@@ -56,7 +61,8 @@ def prompt(conversation: list[Exchange]) -> str:
 
 
 def follows_up(text: str) -> bool:
-    return len(text.split()) <= SHORT or bool(REFERS_BACK.search(text))
+    short = len(text.split()) <= SHORT and not STANDS_ALONE.search(text)
+    return short or bool(REFERS_BACK.search(text))
 
 
 def meaning(text: str, conversation: list[Exchange]) -> str:

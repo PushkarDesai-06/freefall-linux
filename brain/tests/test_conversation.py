@@ -41,6 +41,9 @@ def test_a_yes_means_what_it_answers():
     assert "send Bob" in meaning("now do the same for Ann", past(("send Bob the report", "Sent.")))
     chain = past(("delete the first mail", "Deleted."), ("and the next one", "Deleted."))
     assert "delete" in meaning("again", chain)
+    for new in ("open calculator", "now scroll down", "what time now"):
+        assert meaning(new, chain) == new
+    assert "delete" in meaning("now Ann", chain) and "delete" in meaning("open it", chain)
     assert meaning("open the calculator and add two numbers", asked) == "open the calculator and add two numbers"
 
 
