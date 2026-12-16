@@ -133,6 +133,11 @@ def build_context(
         lines.extend(elements)
     lines.append(f"Held modifiers: {held}")
     lines.append("Confirmed commands: " + ("; ".join(confirmed[-12:]) if confirmed else "none"))
+    if any(" #" in line for line in confirmed[-12:]):
+        lines.append(
+            "Every screenshot numbers its elements anew, so the same #N in two confirmed commands can be two "
+            "different elements. Go by what the screen shows now."
+        )
     if feedback:
         lines.append("Feedback: " + " | ".join(feedback[-6:]))
     for h in hints or []:

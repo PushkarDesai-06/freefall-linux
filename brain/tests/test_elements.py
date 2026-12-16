@@ -301,3 +301,11 @@ def test_session_table_json_roundtrip():
     raw = json.loads(json.dumps(payload(dict(FIELD, enabled=True, value="Je"), SEARCH)))
     t = parse_table(raw)
     assert isinstance(t, ElementTable) and t.get(1)["value"] == "Je" and "enabled" not in t.get(1)
+
+
+def test_prompt_says_that_old_numbers_do_not_carry_over():
+    def context(confirmed):
+        return build_context(task="x", frame=Frame(b"", W, H, 0), turn=2, max_turns=3, held="none",
+                             confirmed=confirmed, feedback=[])
+    assert "numbers its elements anew" in context(["press #6 (ok)"])
+    assert "numbers its elements anew" not in context(["press return (ok)"])
