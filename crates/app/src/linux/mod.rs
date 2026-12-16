@@ -6,4 +6,5 @@ pub mod keys;
 pub mod monitor;
 pub mod picture;
 pub mod process;
+pub mod tab;
 pub mod wayland;

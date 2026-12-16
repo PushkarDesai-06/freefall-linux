@@ -16,7 +16,7 @@ use freefall_core::words;
 
 use crate::brain::Brain;
 use crate::linux::desktop::Linux;
-use crate::linux::monitor::Monitor;
+use crate::linux::monitor::{Monitor, Presses};
 
 const WORKING_STEP: Duration = Duration::from_millis(20);
 /// Often enough to answer the brain's keep-alive messages.
@@ -52,6 +52,8 @@ pub struct Task {
     /// What was asked and answered before.
     pub conversation: Vec<Exchange>,
     pub model: String,
+    /// Codex fast mode. None: as in the user's Codex settings.
+    pub fast: Option<bool>,
     pub mode: Mode,
     /// The only app the agent may see and use.
     pub only_app: Option<OnlyApp>,
@@ -71,6 +73,7 @@ pub enum Request {
     /// Start the brain ahead of the first task.
     Warm {
         model: String,
+        fast: Option<bool>,
     },
     ListApps,
     Run {
@@ -98,6 +101,7 @@ pub struct Handle {
     requests: Sender<Request>,
     abort: Abort,
     busy: Arc<AtomicBool>,
+    presses: Presses,
 }
 
 impl Handle {
@@ -117,7 +121,7 @@ impl Handle {
         }
         self.abort.clear();
         // Before anything else, so that Esc works from the first moment on.
-        let monitor = Monitor::watch(self.abort.clone());
+        let monitor = Monitor::watch(self.abort.clone(), self.presses.clone());
         if task.mode == Mode::Drive {
             monitor.hands().soon();
         }
@@ -127,6 +131,11 @@ impl Handle {
             monitor,
         });
         true
+    }
+
+    /// The user's own keys, as seen while a task runs.
+    pub fn presses(&self) -> &Presses {
+        &self.presses
     }
 
     /// The window showed how the task ended, and the next one may start.
@@ -160,6 +169,7 @@ pub fn start(emit: impl Fn(Event) + Send + 'static) -> (Handle, std::thread::Joi
         requests,
         abort: Abort::default(),
         busy: Arc::default(),
+        presses: Presses::default(),
     };
     let abort = handle.abort.clone();
     let thread = std::thread::Builder::new()
@@ -185,9 +195,9 @@ impl Worker {
         self.desktop().ok();
         loop {
             match inbox.recv_timeout(IDLE_STEP) {
-                Ok(Request::Warm { model }) => {
+                Ok(Request::Warm { model, fast }) => {
                     // A problem shows up again, with a message, on the first task.
-                    self.use_brain(&model).ok();
+                    self.use_brain(&model, fast).ok();
                 }
                 Ok(Request::ListApps) => {
                     let apps = self.open_apps();
@@ -311,8 +321,8 @@ impl Worker {
             error
         };
         let summary = match self.abort.reason() {
-            Some(StopReason::UserInput) => "Stopped because you took over".into(),
-            _ if stopped => "Stopped".into(),
+            Some(StopReason::UserInput) => words::TAKEN_OVER.into(),
+            _ if stopped => words::STOPPED.into(),
             _ => error.clone(),
         };
         if !stopped {
@@ -335,7 +345,7 @@ impl Worker {
         if matches!(task.mode, Mode::Background | Mode::Drive) && task.model == "fake:demo" {
             return Err("The Demo only plans. Pick Dry run, or a real model.".into());
         }
-        self.use_brain(&task.model)?;
+        self.use_brain(&task.model, task.fast)?;
         self.abort.check()?;
         let display = self.display()?;
         let scope = self.scope(task.only_app.as_ref(), display)?;
@@ -380,17 +390,17 @@ impl Worker {
         self.desktop.as_mut().ok_or_else(|| "no desktop".into())
     }
 
-    fn use_brain(&mut self, model: &str) -> Result<(), String> {
+    fn use_brain(&mut self, model: &str, fast: Option<bool>) -> Result<(), String> {
         if self
             .brain
             .as_mut()
-            .is_some_and(|b| b.model == model && b.alive())
+            .is_some_and(|b| b.model == model && b.fast == fast && b.alive())
         {
             return Ok(());
         }
         self.close_session();
         self.brain = None;
-        self.brain = Some(Brain::start(model, &self.abort)?);
+        self.brain = Some(Brain::start(model, fast, &self.abort)?);
         Ok(())
     }
 

@@ -1,70 +1,204 @@
+@define-color ground #14161B;
+@define-color raised #1E2128;
+@define-color lifted #2A2E37;
+@define-color text #F2F3F5;
+@define-color quiet #A3A9B5;
+@define-color edge rgba(255, 255, 255, 0.10);
+@define-color canopy #FF7246;
+@define-color focus #5E9BFF;
+
 window.freefall { background: transparent; }
 
+@keyframes appear { from { opacity: 0; } to { opacity: 1; } }
+
 .card {
-  background-color: #15171C;
-  color: #F2F3F5;
-  border: 1px solid rgba(255, 255, 255, 0.10);
-  border-radius: 16px;
-  padding: 14px;
+  background-color: @ground;
+  color: @text;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 22px;
+  padding: 12px;
   font-size: 14px;
 }
-.card.pill { border-radius: 22px; padding: 7px 8px 7px 14px; }
+.card.pill { border-radius: 26px; padding: 8px 10px; }
+.card.appear { animation: appear 160ms ease-out; }
 
-.card label { color: #F2F3F5; }
-.card .quiet { color: #A3A9B5; font-size: 12px; }
-.card .brand { font-weight: bold; }
-
-.dot { min-width: 10px; min-height: 10px; border-radius: 5px; background-color: #FF7246; }
-.dot.working { background-color: #5E9BFF; }
-.dot.asking { background-color: #F2A600; }
-.dot.ok { background-color: #1FA971; }
-.dot.failed { background-color: #E3365A; }
-
-.card entry {
-  background-image: none;
-  background-color: #23262E;
-  color: #F2F3F5;
-  caret-color: #FF7246;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: 10px;
-  box-shadow: none;
-  padding: 8px 12px;
+.card label { color: @text; }
+.card label selection { background-color: alpha(@focus, 0.45); color: @text; }
+.card .quiet, .card .icon { color: @quiet; }
+.card .quiet { font-size: 12px; }
+.card .title { font-size: 17px; font-weight: bold; }
+.card .time { font-feature-settings: "tnum"; }
+.card .key {
+  color: @quiet;
+  background-color: @lifted;
+  border: 1px solid @edge;
+  border-radius: 5px;
+  padding: 0 5px;
+  font-size: 10px;
 }
-.card entry:focus { border-color: #FF7246; }
 
 .card button {
   background-image: none;
-  background-color: #2C303A;
-  color: #F2F3F5;
-  border: 1px solid rgba(255, 255, 255, 0.10);
+  background-color: @lifted;
+  color: @text;
+  border: 1px solid @edge;
   border-radius: 10px;
   box-shadow: none;
+  outline: 1px solid @focus;
+  outline-offset: -1px;
+  -gtk-outline-radius: 10px;
   text-shadow: none;
-  padding: 5px 12px;
+  padding: 5px 14px;
+  min-height: 22px;
+  transition: background-color 120ms ease-out;
 }
-.card button:hover { background-color: #3A3F4C; }
-.card button:focus { border-color: #5E9BFF; }
-.card button.primary { background-color: #FF7246; color: #15171C; border-color: transparent; }
-.card button.primary label { color: #15171C; font-weight: bold; }
+.card button:hover { background-color: #383D49; }
+.card button.primary, .card button.send { outline-color: @text; outline-offset: -3px; }
+.card button.primary { background-color: @canopy; border-color: transparent; }
+.card button.primary label { color: @ground; font-weight: bold; }
 .card button.primary:hover { background-color: #FF8A63; }
-.card button.stop { color: #FF8FA3; }
-.card button.stop label { color: #FF8FA3; font-weight: bold; }
-.card button.flat { background-color: transparent; border-color: transparent; padding: 3px 8px; }
-.card button.flat:hover { background-color: #2C303A; }
-.card combobox button { padding: 2px 10px; font-size: 12px; }
-
-.card .you {
-  color: #F2F3F5;
-  background-color: #2C303A;
-  border-radius: 10px;
-  margin-top: 6px;
-  padding: 5px 10px;
+.card button.primary .key {
+  background-color: alpha(@ground, 0.12);
+  border-color: alpha(@ground, 0.35);
 }
-.card .said { color: #F2F3F5; }
-.card .step { color: #A3A9B5; font-size: 12px; }
-.card .problem { color: #FF8FA3; }
-.card .notice { background-color: #23262E; border-radius: 12px; padding: 10px 12px; }
-.card .notice.asking { border: 1px solid #F2A600; }
-.card scrolledwindow, .card viewport, .card .log { background-color: transparent; border: none; }
+.card button.flat, .card button.item, .card button.chip, .card button.fold, .card button.link {
+  background-color: transparent;
+  border-color: transparent;
+}
+.card button.flat { padding: 2px 7px; }
+.card button.flat:hover, .card button.link:hover { background-color: @raised; }
+.card button.flat .name { color: @quiet; font-size: 12px; }
+.card button.flat:hover .name, .card button.flat:hover .icon { color: @text; }
+.card button.link { padding: 5px 8px; }
+.card button.link label { color: @quiet; }
+.card button.link:hover label { color: @text; }
 
-.card .choosing:disabled { opacity: 0.4; }
+.card .header { padding: 0 2px; }
+.card .status { font-weight: bold; }
+
+.card .welcome { padding: 6px 4px 14px 4px; }
+.card .hello { padding: 0 8px 10px 8px; }
+.card button.item { padding: 5px 10px; border-radius: 9px; }
+.card button.item:hover { background-color: @raised; }
+.card button.item.chosen { background-color: @lifted; }
+.card button.item.chosen .icon, .card button.item.chosen .tick { color: @canopy; }
+
+.card .composer {
+  background-color: @raised;
+  border: 1px solid @edge;
+  border-radius: 16px;
+  padding: 12px 10px 8px 14px;
+  transition: border-color 120ms ease-out;
+}
+.card .composer.active { border-color: alpha(@canopy, 0.75); }
+.card textview, .card textview text {
+  background-color: transparent;
+  color: @text;
+  caret-color: @canopy;
+  font-size: 15px;
+}
+.card textview text selection { background-color: alpha(@focus, 0.45); color: @text; }
+.card .placeholder { color: #8A909D; font-size: 15px; }
+.card .chips { margin-left: -9px; }
+.card button.chip { padding: 2px 8px; border-radius: 9px; }
+.card button.chip:hover { background-color: @lifted; }
+.card button.chip.open { background-color: @lifted; }
+.card button.chip .chosen-name { color: @quiet; font-size: 12px; }
+.card button.chip:hover .chosen-name, .card button.chip.open .chosen-name,
+.card button.chip:hover .icon, .card button.chip.open .icon { color: @text; }
+.card button.send {
+  background-color: @canopy;
+  border-color: transparent;
+  border-radius: 16px;
+  -gtk-outline-radius: 14px;
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+}
+.card button.send .icon { color: @ground; }
+.card button.send:hover { background-color: #FF8A63; }
+.card button.send:disabled { background-color: @lifted; }
+.card button.send:disabled .icon { color: #767C89; }
+
+.card .footer { padding: 8px 2px 0 6px; }
+
+.card .menu { margin-bottom: 10px; }
+.card .heading { padding: 6px 10px; min-height: 20px; }
+.card .heading .provider { color: @quiet; font-size: 12px; font-weight: bold; }
+.card .heading .fast { font-size: 12px; }
+.card .note { padding: 4px 10px; }
+
+.card switch {
+  background-image: none;
+  background-color: #3A3F4C;
+  border: none;
+  border-radius: 9px;
+  box-shadow: none;
+  outline: none;
+  color: transparent;
+  min-height: 18px;
+}
+.card switch:checked { background-color: @canopy; }
+.card switch:focus { box-shadow: 0 0 0 2px @focus; }
+.card switch slider {
+  background-image: none;
+  background-color: @text;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+  border-radius: 9px;
+  box-shadow: none;
+  min-width: 14px;
+  min-height: 14px;
+  margin: 0;
+}
+
+.card .thread { padding: 10px 14px 14px 4px; }
+.card .you {
+  background-color: @lifted;
+  border-radius: 14px;
+  padding: 7px 12px;
+}
+.card button.fold { padding: 1px 6px; min-height: 18px; margin-left: -7px; }
+.card button.fold:hover label, .card button.fold:hover .icon { color: @text; }
+.card .steps { border-left: 2px solid @lifted; padding-left: 10px; }
+.card .step { color: @quiet; font-size: 12px; }
+.card .step.failed { color: #FF8FA3; }
+.card .problem {
+  background-color: rgba(227, 54, 90, 0.12);
+  border-radius: 12px;
+  padding: 8px 12px;
+}
+.card .problem .icon { color: #FF8FA3; }
+.card button.copy { margin-left: -8px; }
+.card button.plain .name { font-size: 13px; }
+
+.card .question { padding: 6px; }
+.card .question .detail { color: #C9CDD6; }
+
+.card .bar .doing { color: @text; }
+.card button.stop { border-radius: 17px; padding: 3px 12px; }
+.card button.stop .icon { color: #FF8FA3; }
+.card button.stop .name { font-weight: bold; }
+.card button.stop .key { background-color: transparent; }
+
+.card scrollbar, .card scrollbar trough { background-color: transparent; border: none; }
+.card scrollbar slider {
+  background-color: rgba(255, 255, 255, 0.28);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+  border-radius: 6px;
+  min-width: 5px;
+  min-height: 30px;
+  margin: 0;
+}
+.card scrollbar slider:hover { background-color: rgba(255, 255, 255, 0.5); }
+.card scrolledwindow, .card viewport { background-color: transparent; border: none; }
+.card undershoot, .card overshoot { background: none; box-shadow: none; }
+.card undershoot.top { background-image: linear-gradient(to bottom, @ground, alpha(@ground, 0)); }
+.card undershoot.bottom { background-image: linear-gradient(to top, @ground, alpha(@ground, 0)); }
+.card .composer undershoot { background-image: none; }
+.card .menu undershoot, .card scrolledwindow undershoot { min-height: 22px; }
+
+tooltip.background { background-color: @lifted; border: 1px solid @edge; border-radius: 8px; }
+tooltip.background label { color: @text; font-size: 12px; }
+.card .question button:disabled { opacity: 0.45; }

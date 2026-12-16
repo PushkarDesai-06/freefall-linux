@@ -14,14 +14,35 @@ use std::time::{Duration, Instant};
 
 use freefall_core::abort::{Abort, INTERRUPTED, StopReason};
 use freefall_core::transport::WsTransport;
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::settings;
 
 const START_LIMIT: Duration = Duration::from_secs(30);
 
+#[derive(Debug, Deserialize)]
+pub struct CodexModels {
+    /// What `codex:` stands for.
+    pub default: Option<String>,
+    /// Fast mode is on in the user's Codex settings.
+    pub fast: bool,
+    pub models: Vec<CodexModel>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CodexModel {
+    pub id: String,
+    pub name: String,
+    pub about: String,
+    /// It has a fast mode.
+    pub fast: bool,
+}
+
 pub struct Brain {
     pub model: String,
+    /// None: as in the user's Codex settings.
+    pub fast: Option<bool>,
     /// None for a brain the user started (`FREEFALL_BRAIN_PORT`).
     child: Option<Child>,
     port: u16,
@@ -46,6 +67,20 @@ pub fn recipient(model: &str) -> Option<(String, bool)> {
         .ok()?;
     let answer: Value = serde_json::from_slice(&asked.stdout).ok()?;
     Some((answer["url"].as_str()?.into(), answer["usual"].as_bool()?))
+}
+
+/// The Codex models this account can use, or why there are none. Takes a few
+/// seconds.
+pub fn codex_models() -> Result<CodexModels, String> {
+    let asked = Command::new(program()?)
+        .arg("models")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run the brain: {e}"))?;
+    serde_json::from_slice(&asked.stdout).map_err(|_| {
+        let said = String::from_utf8_lossy(&asked.stderr);
+        said.lines().last().unwrap_or("no answer").to_string()
+    })
 }
 
 /// `$FREEFALL_BRAIN`, the installed one, or the one of this checkout.
@@ -83,11 +118,12 @@ fn last_log_line() -> String {
 }
 
 impl Brain {
-    pub fn start(model: &str, abort: &Abort) -> Result<Brain, String> {
+    pub fn start(model: &str, fast: Option<bool>, abort: &Abort) -> Result<Brain, String> {
         if let Some(port) = own_port() {
             let token = std::env::var("FREEFALL_BRAIN_TOKEN").unwrap_or_default();
             return Ok(Brain {
                 model: model.into(),
+                fast,
                 child: None,
                 port,
                 token,
@@ -97,7 +133,11 @@ impl Brain {
         let token = random_token()?;
         std::fs::create_dir_all(settings::state_dir()).ok();
         let log = File::create(log_path()).map_or_else(|_| Stdio::null(), Stdio::from);
-        let child = Command::new(program()?)
+        let mut command = Command::new(program()?);
+        if let Some(fast) = fast {
+            command.env("FREEFALL_CODEX_FAST", if fast { "on" } else { "off" });
+        }
+        let child = command
             .args([
                 "serve",
                 "--provider",
@@ -118,6 +158,7 @@ impl Brain {
             .map_err(|e| format!("cannot start the brain: {e}"))?;
         let mut brain = Brain {
             model: model.into(),
+            fast,
             child: Some(child),
             port: 0,
             token,

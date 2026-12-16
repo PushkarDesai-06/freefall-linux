@@ -52,6 +52,9 @@ pub enum Update {
     },
     Ask {
         id: String,
+        /// What the step is for, in the model's words.
+        purpose: Option<String>,
+        /// What the step does, in ours.
         question: String,
         seconds: f64,
         /// It sends, submits or deletes. Only a yes to this very step counts.
@@ -62,9 +65,11 @@ pub enum Update {
     },
     Ink(Ink),
     /// Where the agent is acting, in desktop points.
+    /// It must be gone by `until`: pictures of the screen are taken after that.
     Agent {
         x: f64,
         y: f64,
+        until: Instant,
     },
     Error(String),
     Finished {
@@ -128,8 +133,8 @@ impl Seen {
     }
 
     fn question(&self) -> String {
-        let name = words::short(&self.name);
-        let description = words::short(&self.description);
+        let name = words::in_one_line(&self.name);
+        let description = words::in_one_line(&self.description);
         match (name.is_empty(), description.is_empty()) {
             (true, true) => "click something without a name".into(),
             (true, false) => format!("press “{description}”"),
@@ -482,8 +487,8 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             .collect();
         self.settling = true;
         let summary = match reason {
-            StopReason::UserInput => "Stopped because you took over",
-            StopReason::Escape => "Stopped",
+            StopReason::UserInput => words::TAKEN_OVER,
+            StopReason::Escape => words::STOPPED,
             StopReason::BrainLost => "Stopped because the brain is gone",
         };
         self.finished(false, summary.into());
@@ -608,13 +613,12 @@ impl<T: Transport, D: Desktop> Session<T, D> {
                     );
                 }
                 let Asked {
-                    mut question,
+                    question,
                     about,
                     harmless,
                     mut last_step,
                 } = self.question(&r.summary, r.element.as_ref());
-                if let Some(purpose) = &r.purpose {
-                    question = format!("{}: {question}", words::inside_a_sentence(purpose));
+                if r.purpose.is_some() {
                     last_step = true;
                 } else if harmless || (self.all_allowed && !last_step) {
                     if let (Some(step), Some(_)) = (r.cmd_id, &about) {
@@ -631,6 +635,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
                 self.free_the_hands(r.cmd_id.as_deref())?;
                 self.updates.push(Update::Ask {
                     id: r.confirm_id.clone(),
+                    purpose: r.purpose,
                     question,
                     seconds: r.countdown_s,
                     last_step,
@@ -669,10 +674,24 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         self.send_state()
     }
 
+    /// The keys that are down, or will be when the step in `note` runs.
+    fn held_keys(&self, note: &str) -> Vec<String> {
+        let mut held = self.desktop.held();
+        held.retain(|k| !k.starts_with("mouse "));
+        for key in words::held_in(note) {
+            if !held.contains(&key) {
+                held.push(key);
+            }
+        }
+        held.sort();
+        held
+    }
+
     /// What the user is asked, with the name of what a click would hit. The
     /// brain goes by the words of the task, so also: can this do no harm?
     fn question(&mut self, summary: &str, element: Option<&ElementRef>) -> Asked {
         let (line, note) = words::split_note(summary);
+        let held = self.held_keys(note);
         let parsed = lines::parse(line);
         if parsed.as_ref().is_ok_and(|l| l.element().is_some()) {
             let presses = matches!(parsed, Ok(Line::PressElement { .. }));
@@ -685,7 +704,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
                 _ => words::describe_fully(line, words::quoted(note)),
             };
             return Asked {
-                question,
+                question: words::while_holding(question, &held),
                 about,
                 harmless,
                 last_step,
@@ -706,6 +725,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         let looks_up = |e: &Element| one_key == "return" && risk::is_search(e);
         let harmless = target.as_ref().is_some_and(|(_, e)| match one_key {
             "" => risk::is_harmless(e),
+            _ if !held.is_empty() => false,
             _ => looks_up(e) || e.role != "field" && risk::is_harmless(e),
         });
         // Text goes into a field. It is not what Enter presses.
@@ -716,10 +736,15 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         );
         let last_step = !moves || target.as_ref().is_some_and(|(_, e)| risk::may_be_final(e));
         let hit = target.map(|(window, e)| Seen::of(&window, &e));
-        let question = match &hit {
-            Some(hit) => hit.question(),
-            None if place.is_some() => "click something without a name".into(),
-            None => words::describe_fully(line, None),
+        let question = match (&hit, &parsed) {
+            (Some(hit), Ok(Line::Press { keys })) => {
+                words::pressed_with(hit.question(), keys, &held)
+            }
+            (Some(hit), _) => words::while_holding(hit.question(), &held),
+            (None, _) if place.is_some() => {
+                words::while_holding("click something without a name".into(), &held)
+            }
+            (None, _) => words::while_holding(words::describe_fully(line, None), &held),
         };
         Asked {
             question,
@@ -1230,8 +1255,9 @@ impl<T: Transport, D: Desktop> Session<T, D> {
     /// Show where the agent acts. Drive mode needs no marker: the pointer is there.
     fn mark(&mut self, x: f64, y: f64) {
         if self.cfg.mode != Mode::Drive {
-            self.updates.push(Update::Agent { x, y });
-            self.quiet_until = Instant::now() + MARKER + Duration::from_millis(60);
+            let until = Instant::now() + MARKER;
+            self.updates.push(Update::Agent { x, y, until });
+            self.quiet_until = until + Duration::from_millis(60);
         }
     }
 
@@ -1402,11 +1428,12 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             return Ok(None);
         }
         let about = Seen::of(window, element);
-        let last_step = risk::is_risky(element);
+        let mut last_step = risk::is_risky(element);
         match self.approved.get(&c.cmd_id) {
             Some(Some(seen)) if *seen == about => return Ok(None),
             // The yes was for something else, whatever this one is called.
-            Some(_) if !self.all_allowed => {}
+            Some(Some(_)) => last_step = true,
+            Some(None) if !self.all_allowed => {}
             _ if last_step => {}
             _ => return Ok(None),
         }
@@ -1419,11 +1446,17 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         about: Seen,
         last_step: bool,
     ) -> Result<Outcome, String> {
+        let held = self.held_keys("");
+        let question = match lines::parse(&c.line) {
+            Ok(Line::Press { keys }) => words::pressed_with(about.question(), &keys, &held),
+            _ => words::while_holding(about.question(), &held),
+        };
         self.free_the_hands(Some(&c.cmd_id))?;
         let id = format!("local-{}", c.cmd_id);
         self.updates.push(Update::Ask {
             id: id.clone(),
-            question: about.question(),
+            purpose: None,
+            question,
             seconds: LOCAL_ASK.as_secs_f64(),
             last_step,
         });
@@ -1684,10 +1717,16 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         self.abort.check()?;
         match (window, element) {
             (Some(window), Some(element)) => self.ask_first(c, &window, &element),
-            _ => match self.approved.get(&c.cmd_id) {
-                Some(Some(_)) => Err("stale_target: what the user said yes to is gone".into()),
-                _ => Ok(None),
-            },
+            _ => self.nothing_to_ask(c),
+        }
+    }
+
+    /// Nothing risky is there. But a yes to something that was there is not a
+    /// yes to whatever took its place.
+    fn nothing_to_ask(&self, c: &WireCommand) -> Result<Option<Outcome>, String> {
+        match self.approved.get(&c.cmd_id) {
+            Some(Some(_)) => Err("stale_target: what the user said yes to is gone".into()),
+            _ => Ok(None),
         }
     }
 
@@ -1695,11 +1734,13 @@ impl<T: Transport, D: Desktop> Session<T, D> {
     fn ask_blindly(&mut self, c: &WireCommand, window: &Window) -> Result<Option<Outcome>, String> {
         self.abort.check()?;
         let about = Seen::unreadable(window);
-        let agreed = self.approved.get(&c.cmd_id) == Some(&Some(about.clone()));
-        if agreed || !self.cfg.confirmations || self.all_allowed {
+        let approved = self.approved.get(&c.cmd_id).and_then(Option::as_ref);
+        let agreed = approved == Some(&about);
+        let replaced = approved.is_some() && !agreed;
+        if agreed || !self.cfg.confirmations || self.all_allowed && !replaced {
             return Ok(None);
         }
-        self.ask_about(c, about, false).map(Some)
+        self.ask_about(c, about, replaced).map(Some)
     }
 
     /// Enter and Space press the button that has the focus.
@@ -1729,7 +1770,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         match element {
             // Text goes into a field, and what Enter sends is for the brain.
             Some(e) if e.role != "field" => self.ask_first(c, window, &e),
-            _ => Ok(None),
+            _ => self.nothing_to_ask(c),
         }
     }
 
@@ -1741,7 +1782,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         let active = self.desktop.active();
         match self.window(active) {
             Some(window) => self.ask_for_keys(c, &window, keys),
-            None => Ok(None),
+            None => self.nothing_to_ask(c),
         }
     }
 

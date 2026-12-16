@@ -1,7 +1,13 @@
 //! The window: a panel to ask in, a small bar while the agent works, and the
 //! questions it has to ask first.
 
+mod composer;
+mod icons;
+mod mark;
+mod menu;
 mod overlay;
+mod question;
+mod thread;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -12,21 +18,36 @@ use freefall_core::protocol::Mode;
 use freefall_core::session::Update;
 use freefall_core::words;
 use gtk::prelude::*;
-use gtk::{gdk, glib, pango};
+use gtk::{gdk, gio, glib, pango};
 use gtk_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
+use crate::brain;
 use crate::ipc::{Answer, Call, Reply};
 use crate::linux::desktop::PANEL_NAMESPACE;
-use crate::settings::{self, MODELS, MODES, Settings};
+use crate::linux::tab::TabKey;
+use crate::settings::{self, CODEX, CodexList, MODES, Settings};
 use crate::worker::{Event, Handle, OnlyApp, OpenApp, Permission, Request, Task};
+use composer::Composer;
+use icons::{Icon, icon};
+use mark::{Look, Mark};
+use menu::{Chip, Fast, Item, Menu, Picture, Section, Which};
 use overlay::Overlay;
+use question::{Card, Choice, Question};
+use thread::{End, Thread, clock};
 
-const WIDTH: i32 = 460;
-const LOG_HEIGHT: i32 = 240;
-const LOG_LINES: usize = 200;
+const WIDTH: i32 = 560;
+const BAR_WIDTH: i32 = 460;
 /// For the panel to leave the screen and the focus to go back to the app.
 const HAND_OVER: Duration = Duration::from_millis(160);
+/// Whoever pressed a key this recently is typing, and the next Tab belongs to
+/// what they type.
+const TYPING: Duration = Duration::from_millis(1500);
+/// For the keyboard to report a press that Hyprland reported already.
+const CATCH_UP: Duration = Duration::from_millis(50);
+/// How old a press on the keyboard may be to be the one Hyprland reported.
+const SAME_PRESS: Duration = Duration::from_millis(500);
 const INK_STAYS: Duration = Duration::from_secs(20);
+const ROWS: usize = 3;
 
 thread_local! {
     static UI: RefCell<Option<Rc<Ui>>> = const { RefCell::new(None) };
@@ -42,76 +63,79 @@ pub fn on_ui(f: impl FnOnce(&Rc<Ui>) + Send + 'static) {
     });
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Look {
-    Ready,
-    Working,
-    Asking,
-    Ok,
-    Failed,
-}
-
-impl Look {
-    const ALL: [(Look, &str); 4] = [
-        (Look::Working, "working"),
-        (Look::Asking, "asking"),
-        (Look::Ok, "ok"),
-        (Look::Failed, "failed"),
-    ];
-}
-
-/// From here on a question gets a scroll bar, so that the buttons stay on the
-/// screen.
-const LONG_QUESTION: usize = 420;
-
-/// One `freefall ask` or one line typed in the panel.
+/// One `freefall ask` or one request typed in the panel.
+#[derive(Clone)]
 struct Wanted {
     text: String,
     mode: Mode,
     model: String,
     only_app: Option<OnlyApp>,
-    caller: Option<Answer>,
 }
-
-type Choice = (&'static str, bool, Box<dyn FnOnce(&Rc<Ui>)>);
 
 pub struct Ui {
     worker: Handle,
     settings: RefCell<Settings>,
     caller: RefCell<Option<Answer>>,
     question: RefCell<Option<String>>,
+    /// While a question is open and the keyboard belongs to the apps.
+    tab: RefCell<Option<TabKey>>,
+    /// Tab has not been let go of since it was pressed in the panel.
+    tab_is_down: Cell<bool>,
     /// A task that waits for the user to agree: who asked for it, if it came
     /// from a terminal.
     waiting: Cell<Option<Option<u64>>>,
-    /// The apps in the picker, in its order after "Whole screen".
     open_apps: RefCell<Vec<OpenApp>>,
+    /// The only app the agent may see. It stays when that app is gone: falling
+    /// back to the whole screen would show more than the user chose.
+    only_app: RefCell<Option<OpenApp>>,
     conversation: RefCell<Conversation>,
+    codex: RefCell<CodexList>,
     overlay: Overlay,
     window: gtk::Window,
     card: gtk::Box,
-    top: gtk::Box,
-    dot: gtk::Box,
-    brand: gtk::Label,
-    status: gtk::Label,
-    stop: gtk::Button,
-    new_chat: gtk::Button,
-    close: gtk::Button,
-    notice: gtk::Box,
-    scroll: gtk::ScrolledWindow,
-    log: gtk::Box,
-    ask: gtk::Box,
-    entry: gtk::Entry,
-    choices: gtk::Box,
-    mode: gtk::ComboBoxText,
-    model: gtk::ComboBoxText,
-    app: gtk::ComboBoxText,
-    hint: gtk::Label,
-    /// Set while code changes a picker, which is not the user choosing.
-    filling: Cell<bool>,
+    bar: Bar,
+    header: Header,
+    welcome: gtk::Box,
+    thread: Thread,
+    menu: Menu,
+    asks: Card,
+    composer: Rc<Composer>,
+    mode: Chip,
+    sight: Chip,
+    model: Chip,
+    footer: Footer,
     collapsed: Cell<bool>,
+    /// The user wants to see the steps while it works.
+    watching: Cell<bool>,
+    began: Cell<Option<Instant>>,
     quitting: Cell<bool>,
     /// The current task said how it ended.
     over: Cell<bool>,
+}
+
+/// What is left of the panel while the agent works.
+struct Bar {
+    view: gtk::Box,
+    mark: Mark,
+    step: gtk::Label,
+    time: gtk::Label,
+    watch: gtk::Button,
+    arrows: [gtk::DrawingArea; 2],
+    stop: gtk::Button,
+}
+
+struct Header {
+    view: gtk::Box,
+    mark: Mark,
+    status: gtk::Label,
+    new_chat: gtk::Button,
+}
+
+struct Footer {
+    view: gtk::Box,
+    who_sees: gtk::Label,
+    back: gtk::Button,
+    back_text: gtk::Label,
 }
 
 fn label(text: &str, class: &str) -> gtk::Label {
@@ -121,18 +145,187 @@ fn label(text: &str, class: &str) -> gtk::Label {
     label
 }
 
+/// Takes the room there is, and is cut off at the end of it.
+fn cut_to_fit(label: &gtk::Label) {
+    label.set_ellipsize(pango::EllipsizeMode::End);
+    label.set_max_width_chars(1);
+    label.set_hexpand(true);
+}
+
 fn button(text: &str, class: &str) -> gtk::Button {
     let button = gtk::Button::with_label(text);
     button.style_context().add_class(class);
     button
 }
 
-fn is(line: &gtk::Widget, class: &str) -> bool {
-    line.style_context().has_class(class)
+/// For a button without words on it, or with too few.
+fn name_it(button: &gtk::Button, what: &str) {
+    button.set_tooltip_text(Some(what));
+    if let Some(accessible) = button.accessible() {
+        accessible.set_name(what);
+    }
+}
+
+fn icon_button(which: Icon, what: &str) -> gtk::Button {
+    let button = gtk::Button::new();
+    button.add(&icon(which, 15));
+    button.style_context().add_class("flat");
+    name_it(&button, what);
+    button
+}
+
+fn key_cap(key: &str) -> gtk::Label {
+    let cap = label(key, "key");
+    cap.set_valign(gtk::Align::Center);
+    cap
 }
 
 fn row(spacing: i32) -> gtk::Box {
     gtk::Box::new(gtk::Orientation::Horizontal, spacing)
+}
+
+fn column(spacing: i32) -> gtk::Box {
+    gtk::Box::new(gtk::Orientation::Vertical, spacing)
+}
+
+fn mode_icon(mode: Mode) -> Icon {
+    match mode {
+        Mode::Background => Icon::Background,
+        Mode::Drive => Icon::Drive,
+        Mode::Guide => Icon::Guide,
+        Mode::DryRun => Icon::DryRun,
+    }
+}
+
+/// The app's own icon, going by the name its launcher shows.
+fn app_picture(name: &str) -> Picture {
+    let apps = gio::AppInfo::all();
+    let shown = |app: &&gio::AppInfo| name == app.display_name() || name == app.name();
+    // A second window of the same app has more behind its name.
+    let begins = |app: &&gio::AppInfo| name.starts_with(app.display_name().as_str());
+    let longest = |app: &&gio::AppInfo| app.display_name().len();
+    let app = apps
+        .iter()
+        .find(shown)
+        .or_else(|| apps.iter().filter(begins).max_by_key(longest));
+    app.and_then(|app| app.icon())
+        .map_or(Picture::Own(Icon::Window), Picture::App)
+}
+
+fn suggestions(mode: Mode) -> [(Icon, &'static str); ROWS] {
+    match mode {
+        Mode::Guide => [
+            (Icon::Screen, "Explain what I am looking at"),
+            (Icon::Guide, "Show me where the settings of this app are"),
+            (Icon::Pencil, "Walk me through this form"),
+        ],
+        _ => [
+            (Icon::Screen, "Explain what I am looking at"),
+            (Icon::Folder, "Open my Downloads folder"),
+            (
+                Icon::Pencil,
+                "Write a reply to this message, but do not send it",
+            ),
+        ],
+    }
+}
+
+impl Bar {
+    fn new() -> Bar {
+        let bar = Bar {
+            view: row(10),
+            mark: Mark::new(30),
+            step: label("", "doing"),
+            time: label("", "quiet"),
+            watch: gtk::Button::new(),
+            arrows: [icon(Icon::Up, 14), icon(Icon::Down, 14)],
+            stop: gtk::Button::new(),
+        };
+        bar.view.style_context().add_class("bar");
+        cut_to_fit(&bar.step);
+        bar.time.style_context().add_class("time");
+        let arrows = row(0);
+        for arrow in &bar.arrows {
+            arrow.set_no_show_all(true);
+            arrows.add(arrow);
+        }
+        bar.watch.add(&arrows);
+        bar.watch.style_context().add_class("flat");
+        bar.show_watching(false);
+        let face = row(6);
+        face.add(&icon(Icon::Stop, 14));
+        face.add(&label("Stop", "name"));
+        for _ in 0..2 {
+            face.add(&key_cap("Esc"));
+        }
+        bar.stop.add(&face);
+        bar.stop.style_context().add_class("stop");
+        name_it(&bar.stop, "Stop, or press Esc twice");
+        bar.view.add(&bar.mark.area);
+        bar.view.add(&bar.step);
+        bar.view.add(&bar.time);
+        bar.view.add(&bar.watch);
+        bar.view.add(&bar.stop);
+        bar
+    }
+
+    fn show_watching(&self, on: bool) {
+        self.arrows[0].set_visible(!on);
+        self.arrows[1].set_visible(on);
+        name_it(
+            &self.watch,
+            if on {
+                "Hide the steps"
+            } else {
+                "Show the steps"
+            },
+        );
+    }
+}
+
+impl Header {
+    fn new() -> Header {
+        let header = Header {
+            view: row(8),
+            mark: Mark::new(22),
+            status: label("", "status"),
+            new_chat: gtk::Button::new(),
+        };
+        header.view.style_context().add_class("header");
+        header.status.set_hexpand(true);
+        let face = row(6);
+        face.add(&icon(Icon::Pencil, 14));
+        face.add(&label("New chat", "name"));
+        header.new_chat.add(&face);
+        header.new_chat.style_context().add_class("flat");
+        name_it(&header.new_chat, "New chat (Ctrl+N)");
+        header.view.add(&header.mark.area);
+        header.view.add(&header.status);
+        header.view.add(&header.new_chat);
+        header
+    }
+}
+
+impl Footer {
+    fn new() -> Footer {
+        let footer = Footer {
+            view: row(6),
+            who_sees: label("", "quiet"),
+            back: gtk::Button::new(),
+            back_text: label("Hide", "quiet"),
+        };
+        footer.view.style_context().add_class("footer");
+        cut_to_fit(&footer.who_sees);
+        let face = row(6);
+        face.add(&key_cap("Esc"));
+        face.add(&footer.back_text);
+        footer.back.add(&face);
+        footer.back.style_context().add_class("flat");
+        footer.view.add(&icon(Icon::Shield, 13));
+        footer.view.add(&footer.who_sees);
+        footer.view.add(&footer.back);
+        footer
+    }
 }
 
 impl Ui {
@@ -147,6 +340,9 @@ impl Ui {
                 gtk::STYLE_PROVIDER_PRIORITY_USER,
             );
         }
+        if let Some(gtk) = gtk::Settings::default() {
+            gtk.set_gtk_label_select_on_focus(false);
+        }
         let window = gtk::Window::new(gtk::WindowType::Toplevel);
         window.set_title("Freefall");
         window.style_context().add_class("freefall");
@@ -158,123 +354,162 @@ impl Ui {
         window.set_resizable(false);
         overlay::see_through(&window);
 
-        let dot = row(0);
-        dot.style_context().add_class("dot");
-        dot.set_valign(gtk::Align::Center);
-        let status = label("What should I do?", "quiet");
-        status.set_ellipsize(pango::EllipsizeMode::End);
-        status.set_hexpand(true);
         let ui = Rc::new(Ui {
             worker,
             settings: RefCell::new(settings),
             caller: RefCell::default(),
             question: RefCell::default(),
+            tab: RefCell::default(),
+            tab_is_down: Cell::default(),
             waiting: Cell::default(),
             open_apps: RefCell::default(),
+            only_app: RefCell::default(),
             conversation: RefCell::default(),
+            codex: RefCell::default(),
             overlay: Overlay::new(),
             window,
-            card: gtk::Box::new(gtk::Orientation::Vertical, 10),
-            top: row(8),
-            dot,
-            brand: label("Freefall", "brand"),
-            status,
-            stop: button("Stop", "stop"),
-            new_chat: button("New chat", "flat"),
-            close: button("Hide", "flat"),
-            notice: gtk::Box::new(gtk::Orientation::Vertical, 8),
-            scroll: gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE),
-            log: gtk::Box::new(gtk::Orientation::Vertical, 5),
-            ask: row(8),
-            entry: gtk::Entry::new(),
-            choices: row(6),
-            mode: gtk::ComboBoxText::new(),
-            model: gtk::ComboBoxText::new(),
-            app: gtk::ComboBoxText::new(),
-            hint: label("", "quiet"),
-            filling: Cell::new(false),
-            quitting: Cell::default(),
+            card: column(0),
+            bar: Bar::new(),
+            header: Header::new(),
+            welcome: column(2),
+            thread: Thread::new(),
+            menu: Menu::new(),
+            asks: Card::new(),
+            composer: Composer::new(),
+            mode: Chip::new("How it works"),
+            sight: Chip::new("What it may see"),
+            model: Chip::new("Model"),
+            footer: Footer::new(),
             collapsed: Cell::new(false),
+            watching: Cell::default(),
+            began: Cell::default(),
+            quitting: Cell::default(),
             over: Cell::new(true),
         });
         ui.arrange();
         ui.connect();
-        ui.fill_pickers();
+        ui.name_chips();
+        ui.greet();
+        ui.lay_out();
         UI.with(|slot| *slot.borrow_mut() = Some(ui.clone()));
         ui
     }
 
     fn arrange(&self) {
         self.card.style_context().add_class("card");
-        self.top.add(&self.dot);
-        self.top.add(&self.brand);
-        self.top.add(&self.status);
-        self.top.add(&self.stop);
-        self.top.add(&self.new_chat);
-        self.top.add(&self.close);
-        self.notice.style_context().add_class("notice");
-        self.log.style_context().add_class("log");
-        self.scroll
-            .set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-        self.scroll.set_propagate_natural_height(true);
-        self.scroll.set_max_content_height(LOG_HEIGHT);
-        self.scroll.add(&self.log);
-        self.entry.set_hexpand(true);
-        self.ask.add(&self.entry);
-        let go = button("Go", "primary");
-        let entry = self.entry.clone();
-        go.connect_clicked(move |_| entry.emit_activate());
-        self.ask.add(&go);
-        for (picker, name) in [
-            (&self.mode, "Mode"),
-            (&self.app, "What it may see"),
-            (&self.model, "Model"),
-        ] {
-            picker.set_tooltip_text(Some(name));
-            self.choices.add(picker);
+        self.welcome.style_context().add_class("welcome");
+        for chip in [&self.mode, &self.sight, &self.model] {
+            self.composer.chips.add(&chip.button);
         }
-        self.hint.set_line_wrap(true);
-        self.hint.set_max_width_chars(48);
-        for part in [&self.top, &self.notice] {
-            self.card.add(part);
+        // Everything that comes and goes is above the box to write in, which
+        // therefore stays where it is.
+        for part in self.parts() {
+            self.card.add(&part);
         }
-        self.card.add(&self.scroll);
-        for part in [&self.ask, &self.choices] {
-            part.style_context().add_class("choosing");
-            self.card.add(part);
-        }
-        self.card.add(&self.hint);
         self.window.add(&self.card);
         self.card.show_all();
-        self.notice.hide();
-        self.scroll.hide();
-        self.stop.hide();
-        self.show_where_we_are();
     }
 
-    /// Is this the start of a conversation, or in the middle of one?
-    fn show_where_we_are(&self) {
-        let fresh = self.conversation.borrow().is_empty();
-        self.new_chat.set_visible(!fresh && !self.collapsed.get());
-        self.entry.set_placeholder_text(Some(if fresh {
-            "What should I do?"
+    fn parts(&self) -> [gtk::Widget; 8] {
+        [
+            self.header.view.clone().upcast(),
+            self.welcome.clone().upcast(),
+            self.thread.view.clone().upcast(),
+            self.menu.view.clone().upcast(),
+            self.asks.view.clone().upcast(),
+            self.bar.view.clone().upcast(),
+            self.composer.view.clone().upcast(),
+            self.footer.view.clone().upcast(),
+        ]
+    }
+
+    /// Shows the parts that belong to what is going on.
+    fn lay_out(&self) {
+        let small = self.collapsed.get();
+        let asking = self.is_asking();
+        let list = self.menu.open().is_some();
+        let talked = !self.thread.is_empty();
+        let writing = !small && !asking;
+        let shown = [
+            writing && talked,
+            writing && !list && !talked,
+            !asking && !list && talked && (!small || self.watching.get()),
+            writing && list,
+            asking,
+            small && !asking,
+            writing,
+            writing,
+        ];
+        for (part, show) in self.parts().iter().zip(shown) {
+            part.set_visible(show);
+        }
+        let only_bar = small && !asking && !self.watching.get();
+        let style = self.card.style_context();
+        if only_bar {
+            style.add_class("pill");
         } else {
+            style.remove_class("pill");
+        }
+        self.card
+            .set_size_request(if only_bar { BAR_WIDTH } else { WIDTH }, -1);
+        self.composer.set_placeholder(if talked {
             "Reply, or ask for something else"
-        }));
+        } else {
+            "Ask for anything on this computer"
+        });
+        self.footer
+            .back_text
+            .set_text(if list { "Back" } else { "Hide" });
+        self.window.resize(1, 1);
     }
 
-    fn start_new_chat(&self) {
+    fn is_asking(&self) -> bool {
+        self.waiting.get().is_some() || self.question.borrow().is_some()
+    }
+
+    /// The first thing to see: ideas, or what was asked before.
+    fn greet(self: &Rc<Self>) {
+        self.welcome.foreach(|old| self.welcome.remove(old));
+        let hello = row(10);
+        hello.style_context().add_class("hello");
+        hello.add(&Mark::new(26).area);
+        hello.add(&label("What should I do?", "title"));
+        self.welcome.add(&hello);
+        let recent = self.composer.recent(ROWS).into_iter();
+        let recent = recent.map(|text| (Icon::Clock, text));
+        let ideas = suggestions(self.settings.borrow().mode).into_iter();
+        let ideas = ideas.map(|(icon, text)| (icon, text.to_string()));
+        for (which, text) in recent.chain(ideas).take(ROWS) {
+            let line = row(10);
+            line.add(&icon(which, 15));
+            let words = label(&text.replace('\n', " "), "name");
+            cut_to_fit(&words);
+            line.add(&words);
+            let idea = gtk::Button::new();
+            idea.add(&line);
+            idea.style_context().add_class("item");
+            let composer = self.composer.clone();
+            idea.connect_clicked(move |_| {
+                composer.set_text(&text);
+                composer.focus();
+            });
+            self.welcome.add(&idea);
+        }
+        let seen = self.welcome.is_visible();
+        self.welcome.show_all();
+        self.welcome.set_visible(seen);
+    }
+
+    fn start_new_chat(self: &Rc<Self>) {
         self.conversation.borrow_mut().clear();
-        self.log.foreach(|line| self.log.remove(line));
-        self.scroll.hide();
+        self.thread.clear();
         if !self.worker.busy() {
             self.forget_waiting();
+            self.close_menu();
             self.overlay.clear();
-            self.set_look(Look::Ready);
-            self.set_status("What should I do?");
         }
-        self.show_where_we_are();
-        self.window.resize(1, 1);
+        self.greet();
+        self.lay_out();
     }
 
     fn connect(self: &Rc<Self>) {
@@ -286,186 +521,345 @@ impl Ui {
                 }
             }
         };
-        let submit = on(Ui::submit_typed);
-        self.entry.connect_activate(move |_| submit());
-        let stop = on(|ui| ui.stop());
-        self.stop.connect_clicked(move |_| stop());
-        let new_chat = on(|ui| {
+        let press = |button: &gtk::Button, f: fn(&Rc<Ui>)| {
+            let f = on(f);
+            button.connect_clicked(move |_| f());
+        };
+        press(&self.composer.send, |ui| ui.ask_for(ui.composer.text()));
+        press(&self.bar.stop, |ui| ui.stop());
+        press(&self.bar.watch, |ui| ui.watch(!ui.watching.get()));
+        press(&self.header.new_chat, |ui| {
             ui.start_new_chat();
-            ui.entry.grab_focus();
+            ui.composer.focus();
         });
-        self.new_chat.connect_clicked(move |_| new_chat());
-        let hide = on(Ui::hide);
-        self.close.connect_clicked(move |_| hide());
-        let escape = on(Ui::hide);
-        self.window.connect_key_press_event(move |_, key| {
-            if key.keyval() == gdk::keys::constants::Escape {
-                escape();
-                return glib::Propagation::Stop;
+        press(&self.footer.back, Ui::back);
+        press(&self.mode.button, |ui| ui.pick(Which::Mode));
+        press(&self.sight.button, |ui| ui.pick(Which::Sight));
+        press(&self.model.button, |ui| ui.pick(Which::Model));
+        let ui = Rc::downgrade(self);
+        self.window.connect_key_press_event(move |_, event| {
+            let Some(ui) = ui.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let held = event.state() & gtk::accelerator_get_default_mod_mask();
+            match event.keyval() {
+                gdk::keys::constants::Escape => ui.back(),
+                gdk::keys::constants::Tab if held.is_empty() && ui.is_asking() => {
+                    // A key held down repeats. One press answers one question.
+                    if !ui.tab_is_down.replace(true) {
+                        ui.asks.say_yes();
+                    }
+                }
+                gdk::keys::constants::n
+                    if held == gdk::ModifierType::CONTROL_MASK && !ui.worker.busy() =>
+                {
+                    ui.start_new_chat();
+                    ui.composer.focus();
+                }
+                _ => return glib::Propagation::Proceed,
+            }
+            glib::Propagation::Stop
+        });
+        let ui = Rc::downgrade(self);
+        self.window.connect_key_release_event(move |_, event| {
+            if let Some(ui) = ui.upgrade()
+                && event.keyval() == gdk::keys::constants::Tab
+            {
+                ui.tab_is_down.set(false);
             }
             glib::Propagation::Proceed
         });
+        let ui = Rc::downgrade(self);
+        self.window.connect_focus_out_event(move |_, _| {
+            if let Some(ui) = ui.upgrade() {
+                ui.tab_is_down.set(false);
+            }
+            glib::Propagation::Proceed
+        });
+        self.worker.presses().listen(|| on_ui(|ui| ui.hold_tab()));
         self.window
             .connect_delete_event(|_, _| glib::Propagation::Stop);
-        for picker in [&self.mode, &self.model] {
-            let chosen = on(Ui::remember_choices);
-            picker.connect_changed(move |_| chosen());
+    }
+
+    /// One step back: out of a list, out of a question, or away.
+    fn back(self: &Rc<Self>) {
+        if self.menu.open().is_some() {
+            self.close_menu();
+        } else if self.waiting.get().is_some() {
+            self.forget_waiting();
+            self.composer.focus();
+        } else {
+            self.hide();
         }
-        let resized = self.scroll.clone();
-        self.log.connect_size_allocate(move |_, _| {
-            let bar = resized.vadjustment();
-            bar.set_value(bar.upper() - bar.page_size());
+    }
+
+    fn pick(self: &Rc<Self>, which: Which) {
+        if self.menu.open() == Some(which) {
+            return self.close_menu();
+        }
+        match which {
+            Which::Mode => {}
+            Which::Sight => self.worker.send(Request::ListApps),
+            Which::Model => self.find_codex_models(),
+        }
+        self.menu.set_open(Some(which));
+        self.mark_chips();
+        self.fill_menu();
+        self.lay_out();
+    }
+
+    fn close_menu(&self) {
+        if self.menu.open().is_some() {
+            self.menu.set_open(None);
+            self.mark_chips();
+            self.lay_out();
+            self.composer.focus();
+        }
+    }
+
+    fn mark_chips(&self) {
+        let open = self.menu.open();
+        self.mode.set_open(open == Some(Which::Mode));
+        self.sight.set_open(open == Some(Which::Sight));
+        self.model.set_open(open == Some(Which::Model));
+    }
+
+    fn fill_menu(self: &Rc<Self>) {
+        let sections = match self.menu.open() {
+            Some(Which::Mode) => self.modes(),
+            Some(Which::Sight) => self.sights(),
+            Some(Which::Model) => self.models(),
+            None => return,
+        };
+        self.menu.fill(sections);
+    }
+
+    /// What a press on an entry does: `f`, and the list closes.
+    fn choice(self: &Rc<Self>, f: impl Fn(&Rc<Ui>) + 'static) -> Box<dyn Fn()> {
+        let ui = Rc::downgrade(self);
+        Box::new(move || {
+            if let Some(ui) = ui.upgrade() {
+                f(&ui);
+                ui.name_chips();
+                ui.close_menu();
+            }
+        })
+    }
+
+    fn modes(self: &Rc<Self>) -> Vec<Section> {
+        let now = self.settings.borrow().mode;
+        let item = |(mode, name, about): (Mode, &str, &str)| Item {
+            picture: Some(Picture::Own(mode_icon(mode))),
+            name: name.into(),
+            about: about.into(),
+            chosen: mode == now,
+            choose: self.choice(move |ui| {
+                ui.settings.borrow_mut().mode = mode;
+                ui.choices_changed();
+                ui.greet();
+            }),
+        };
+        vec![Section {
+            heading: "How it works",
+            items: MODES.map(item).into(),
+            ..Default::default()
+        }]
+    }
+
+    fn sights(self: &Rc<Self>) -> Vec<Section> {
+        let only = self.only_app.borrow().clone();
+        let open = self.open_apps.borrow();
+        let item = |app: Option<&OpenApp>, about: &str| {
+            let chosen = app.map(|a| a.process) == only.as_ref().map(|a| a.process);
+            let app = app.cloned();
+            Item {
+                picture: Some(match &app {
+                    Some(app) => app_picture(&app.name),
+                    None => Picture::Own(Icon::Screen),
+                }),
+                name: app
+                    .as_ref()
+                    .map_or("Whole screen".into(), |a| a.name.clone()),
+                about: about.into(),
+                chosen,
+                choose: self.choice(move |ui| *ui.only_app.borrow_mut() = app.clone()),
+            }
+        };
+        let mut apps: Vec<Item> = open.iter().map(|app| item(Some(app), "")).collect();
+        let gone = only
+            .as_ref()
+            .filter(|only| !open.iter().any(|app| app.process == only.process));
+        apps.extend(gone.map(|app| item(Some(app), "Not open any more")));
+        let note = apps.is_empty().then(|| "No app is open".into());
+        vec![
+            Section {
+                heading: "What it may see and use",
+                items: vec![item(None, "Every app on it")],
+                ..Default::default()
+            },
+            Section {
+                heading: "Only one app",
+                items: apps,
+                note,
+                ..Default::default()
+            },
+        ]
+    }
+
+    fn models(self: &Rc<Self>) -> Vec<Section> {
+        let (settings, codex) = (self.settings.borrow(), self.codex.borrow());
+        let providers = settings::providers(&codex, &settings.model);
+        let section = |provider: settings::Provider| {
+            let ui = Rc::downgrade(self);
+            let set_fast = move |on| {
+                if let Some(ui) = ui.upgrade() {
+                    ui.settings.borrow_mut().codex_fast = Some(on);
+                    ui.choices_changed();
+                    ui.name_chips();
+                }
+            };
+            let fast = settings.fast(&codex).filter(|_| provider.has_fast);
+            let item = |choice: settings::Choice| Item {
+                picture: None,
+                chosen: choice.spec == settings.model,
+                name: choice.name,
+                about: choice.about,
+                choose: self.choice(move |ui| {
+                    ui.settings.borrow_mut().model = choice.spec.clone();
+                    ui.choices_changed();
+                }),
+            };
+            Section {
+                heading: provider.name,
+                fast: fast.map(|on| Fast {
+                    on,
+                    changed: Box::new(set_fast),
+                }),
+                items: provider.choices.into_iter().map(item).collect(),
+                note: provider.note,
+            }
+        };
+        providers.into_iter().map(section).collect()
+    }
+
+    /// Asks Codex once which models there are, and again when that failed.
+    fn find_codex_models(self: &Rc<Self>) {
+        if matches!(*self.codex.borrow(), CodexList::Asked | CodexList::Found(_)) {
+            return;
+        }
+        *self.codex.borrow_mut() = CodexList::Asked;
+        std::thread::spawn(|| {
+            let found = brain::codex_models();
+            on_ui(move |ui| {
+                *ui.codex.borrow_mut() = match found {
+                    Ok(found) => CodexList::Found(found),
+                    Err(why) => CodexList::Failed(why),
+                };
+                ui.name_chips();
+                // Only now is it known whether the model has a fast mode.
+                if !ui.worker.busy() {
+                    ui.warm_brain();
+                }
+                if ui.menu.open() == Some(Which::Model) {
+                    ui.fill_menu();
+                }
+            });
         });
     }
 
-    fn fill_pickers(&self) {
-        self.filling.set(true);
-        let settings = self.settings.borrow();
-        for (mode, name, _) in MODES {
-            self.mode.append(Some(&format!("{mode:?}")), name);
-        }
-        self.mode
-            .set_active_id(Some(&format!("{:?}", settings.mode)));
-        for (spec, name) in MODELS {
-            self.model.append(Some(spec), name);
-        }
-        if MODELS.iter().all(|(spec, _)| *spec != settings.model) {
-            self.model.append(Some(&settings.model), &settings.model);
-        }
-        self.model.set_active_id(Some(&settings.model));
-        self.filling.set(false);
-        drop(settings);
-        self.fill_apps(Vec::new());
-        self.show_hint();
-    }
-
-    fn fill_apps(&self, mut open: Vec<OpenApp>) {
-        // A pick stays when its app is gone. Falling back to the whole screen
-        // would show the agent more than the user chose.
-        let picked = self.picked_app();
-        let mut place = None;
-        if let Some(picked) = picked {
-            place = open.iter().position(|app| app.process == picked.process);
-            if place.is_none() {
-                place = Some(open.len());
-                open.push(picked);
-            }
-        }
-        self.app.remove_all();
-        self.app.append_text("Whole screen");
-        for app in &open {
-            self.app.append_text(&format!("Only {}", app.name));
-        }
+    fn apps_found(self: &Rc<Self>, open: Vec<OpenApp>) {
         *self.open_apps.borrow_mut() = open;
-        self.app.set_active(Some(place.map_or(0, |i| i as u32 + 1)));
+        if self.menu.open() == Some(Which::Sight) {
+            self.fill_menu();
+        }
     }
 
-    fn picked_app(&self) -> Option<OpenApp> {
-        let place = self.app.active()?.checked_sub(1)?;
-        self.open_apps.borrow().get(place as usize).cloned()
-    }
-
-    fn chosen_mode(&self) -> Mode {
-        let id = self.mode.active_id().unwrap_or_default();
-        MODES
-            .iter()
-            .find(|(mode, _, _)| format!("{mode:?}") == id)
-            .map_or(Mode::Background, |(mode, _, _)| *mode)
-    }
-
-    fn show_hint(&self) {
+    /// Writes on the chips what is chosen, and under them who gets to see it.
+    fn name_chips(&self) {
         let settings = self.settings.borrow();
-        let what = MODES
-            .iter()
-            .find(|(mode, _, _)| *mode == settings.mode)
-            .map_or("", |(_, _, hint)| hint);
-        let where_to = match settings::recipient(&settings.model) {
-            Some(company) => format!("Shares the screen with {company} while it works."),
-            None => "Nothing leaves this computer.".into(),
+        let mode = MODES.iter().find(|(mode, _, _)| *mode == settings.mode);
+        let (_, name, about) = mode.unwrap_or(&MODES[0]);
+        self.mode.set(&Picture::Own(mode_icon(settings.mode)), name);
+        self.mode.button.set_tooltip_text(Some(about));
+        let only = self.only_app.borrow();
+        match &*only {
+            Some(app) => self.sight.set(&app_picture(&app.name), &app.name),
+            None => self.sight.set(&Picture::Own(Icon::Screen), "Whole screen"),
+        }
+        let model = settings.model_label(&self.codex.borrow());
+        self.model.set(&Picture::Own(Icon::Model), &model);
+        let sees = match (settings::recipient(&settings.model), &*only) {
+            (None, _) => "Nothing leaves this computer".into(),
+            (Some(who), Some(app)) => {
+                let who = words::capitalized(&who);
+                format!("{who} sees {} while Freefall works", app.name)
+            }
+            (Some(who), None) => {
+                let who = words::capitalized(&who);
+                format!("{who} sees your screen while Freefall works")
+            }
         };
-        self.hint.set_text(&format!("{what}. {where_to}"));
+        self.footer.who_sees.set_text(&sees);
+        self.footer.who_sees.set_tooltip_text(Some(&sees));
     }
 
-    fn remember_choices(self: &Rc<Self>) {
-        if self.filling.get() {
-            return;
-        }
-        {
-            let mut settings = self.settings.borrow_mut();
-            settings.mode = self.chosen_mode();
-            if let Some(model) = self.model.active_id() {
-                settings.model = model.into();
-            }
-        }
+    fn choices_changed(self: &Rc<Self>) {
         self.save();
-        self.show_hint();
         self.warm();
     }
 
     fn save(&self) {
         if let Err(e) = self.settings.borrow().save() {
-            self.add_line(&e, "problem");
+            self.thread.trouble(&e);
         }
     }
 
     /// Starts the brain early, so the first task need not wait for it.
-    pub fn warm(&self) {
+    pub fn warm(self: &Rc<Self>) {
+        self.warm_brain();
+        if self.settings.borrow().must_agree(CODEX).is_none() {
+            self.find_codex_models();
+        }
+    }
+
+    fn warm_brain(&self) {
         let settings = self.settings.borrow();
         if settings.must_agree(&settings.model).is_none() {
             self.worker.send(Request::Warm {
                 model: settings.model.clone(),
+                fast: settings.fast_for(&settings.model, &self.codex.borrow()),
             });
         }
     }
 
-    fn set_look(&self, look: Look) {
-        let style = self.dot.style_context();
-        for (this, class) in Look::ALL {
-            if this == look {
-                style.add_class(class)
-            } else {
-                style.remove_class(class)
-            }
-        }
-    }
-
     fn set_status(&self, text: &str) {
-        self.status.set_text(text);
+        self.bar.step.set_text(&words::capitalized(text));
     }
 
-    fn add_line(&self, text: &str, class: &str) {
-        // The answer often comes twice: once said, once as the summary.
-        let so_far = self.log.children();
-        let mut this_time = so_far.iter().rev().take_while(|line| !is(line, "you"));
-        let says_it = |line: &gtk::Widget| {
-            let line = line.downcast_ref::<gtk::Label>();
-            line.is_some_and(|line| line.text() == text)
-        };
-        if matches!(class, "said" | "problem") && this_time.any(says_it) {
-            return;
-        }
-        let line = label(text, class);
-        line.set_line_wrap(true);
-        line.set_line_wrap_mode(pango::WrapMode::WordChar);
-        line.set_max_width_chars(46);
-        line.set_selectable(false);
-        self.log.add(&line);
-        line.show();
-        let lines = self.log.children();
-        for old in lines.iter().take(lines.len().saturating_sub(LOG_LINES)) {
-            self.log.remove(old);
-        }
-        if !self.collapsed.get() {
-            self.scroll.show();
-        }
+    /// Shows or hides the steps above the bar while it works.
+    fn watch(&self, on: bool) {
+        self.watching.set(on);
+        self.bar.show_watching(on);
+        self.thread.watch(on);
+        self.lay_out();
     }
 
     pub fn show(self: &Rc<Self>) {
         self.set_collapsed(self.worker.busy());
-        self.window.show();
+        self.appear();
         if !self.worker.busy() {
             self.worker.send(Request::ListApps);
-            self.entry.grab_focus();
+            self.composer.focus();
+        }
+        self.find_codex_models();
+    }
+
+    fn appear(&self) {
+        if !self.window.is_visible() {
+            let style = self.card.style_context();
+            style.remove_class("appear");
+            self.window.show();
+            style.add_class("appear");
         }
     }
 
@@ -473,6 +867,7 @@ impl Ui {
         // While it works, the bar with Stop stays.
         if !self.worker.busy() {
             self.forget_waiting();
+            self.close_menu();
             self.window.hide();
             self.overlay.clear();
         }
@@ -492,36 +887,14 @@ impl Ui {
 
     /// The small bar never takes the keyboard: that belongs to the apps.
     fn set_collapsed(&self, small: bool) {
+        self.close_menu();
         self.collapsed.set(small);
-        let style = self.card.style_context();
-        if small {
-            style.add_class("pill")
-        } else {
-            style.remove_class("pill")
-        }
-        self.card
-            .set_size_request(if small { -1 } else { WIDTH }, -1);
-        self.status.set_max_width_chars(if small { 44 } else { 38 });
         self.window.set_keyboard_mode(if small {
             KeyboardMode::None
         } else {
             KeyboardMode::OnDemand
         });
-        for part in [
-            self.brand.upcast_ref::<gtk::Widget>(),
-            self.close.upcast_ref(),
-        ] {
-            part.set_visible(!small);
-        }
-        for part in [&self.ask, &self.choices] {
-            part.set_visible(!small);
-        }
-        self.show_where_we_are();
-        self.hint.set_visible(!small);
-        self.stop.set_visible(small);
-        self.scroll
-            .set_visible(!small && !self.log.children().is_empty());
-        self.window.resize(1, 1);
+        self.lay_out();
     }
 
     fn stop(&self) {
@@ -536,8 +909,7 @@ impl Ui {
     /// Drops a task the user has not agreed to yet. Its caller gets to know.
     fn forget_waiting(&self) {
         if self.waiting.take().is_some() {
-            self.close_notice();
-            self.set_look(Look::Ready);
+            self.close_question();
         }
     }
 
@@ -549,8 +921,7 @@ impl Ui {
         }
     }
 
-    fn submit_typed(self: &Rc<Self>) {
-        let text = self.entry.text().trim().to_string();
+    fn ask_for(self: &Rc<Self>, text: String) {
         if text.is_empty() || self.worker.busy() {
             return;
         }
@@ -559,138 +930,122 @@ impl Ui {
             text,
             mode: settings.mode,
             model: settings.model.clone(),
-            only_app: self.picked_app().map(OnlyApp::Picked),
-            caller: None,
+            only_app: self.only_app.borrow().clone().map(OnlyApp::Picked),
         };
         drop(settings);
-        self.submit(wanted);
+        self.submit(wanted, None);
     }
 
     /// Asks what must be asked first, then starts.
-    fn submit(self: &Rc<Self>, wanted: Wanted) {
-        let caller = wanted.caller.as_ref().map(|c| c.caller);
+    fn submit(self: &Rc<Self>, wanted: Wanted, caller: Option<Answer>) {
+        let asker = caller.as_ref().map(|c| c.caller);
         let company = self.settings.borrow().must_agree(&wanted.model);
         if let Some(company) = company {
-            let seen = match &wanted.only_app {
-                Some(app) => format!("pictures and text of {}", app.name()),
-                None => "pictures of your screen and the text of the app you are using".into(),
+            let (what, seen) = match &wanted.only_app {
+                Some(app) => (
+                    app.name().to_string(),
+                    format!("pictures and text of {}", app.name()),
+                ),
+                None => (
+                    "your screen".into(),
+                    "pictures of your screen and the text of the app you are using".into(),
+                ),
             };
-            let question = format!(
-                "While it works, Freefall sends {seen} to {company}, along with your conversation."
+            let title = format!("Show {what} to {company}?");
+            let text = format!(
+                "While it works, Freefall sends {seen} to {company}, along with your \
+                 conversation. Freefall asks this only once."
             );
-            let agree: Choice = (
-                "Agree",
-                true,
-                Box::new(move |ui: &Rc<Ui>| {
-                    ui.settings.borrow_mut().agreed.push(company);
-                    ui.save();
-                    ui.submit(wanted);
-                }),
-            );
-            return self.ask_first(caller, &question, vec![agree]);
+            return self.ask_first(asker, title, text, "Agree", move |ui| {
+                ui.settings.borrow_mut().agreed.push(company);
+                ui.save();
+                ui.submit(wanted, caller);
+            });
         }
         if wanted.mode == Mode::Drive && !self.settings.borrow().drive_allowed {
-            let question = "Drive mode moves your real mouse and types on your keyboard. \
-                            Touch either one, or press Esc twice, to take over. \
-                            Freefall asks this only once.";
-            let allow: Choice = (
-                "Allow",
-                true,
-                Box::new(move |ui: &Rc<Ui>| {
-                    ui.settings.borrow_mut().drive_allowed = true;
-                    ui.save();
-                    ui.submit(wanted);
-                }),
-            );
-            return self.ask_first(caller, question, vec![allow]);
+            let title = "Let Freefall use your mouse and keyboard?".into();
+            let text = "Drive mode moves your real mouse and types on your keyboard. \
+                        Touch either one, or press Esc twice, to take over. \
+                        Freefall asks this only once."
+                .into();
+            return self.ask_first(asker, title, text, "Allow", move |ui| {
+                ui.settings.borrow_mut().drive_allowed = true;
+                ui.save();
+                ui.submit(wanted, caller);
+            });
         }
-        self.start(wanted);
+        self.start(wanted, caller);
     }
 
-    fn ask_first(self: &Rc<Self>, caller: Option<u64>, question: &str, mut choices: Vec<Choice>) {
+    fn ask_first(
+        self: &Rc<Self>,
+        caller: Option<u64>,
+        title: String,
+        text: String,
+        yes: &'static str,
+        go_on: impl FnOnce(&Rc<Ui>) + 'static,
+    ) {
         self.set_collapsed(false);
-        self.window.show();
-        choices.insert(
-            0,
-            (
-                "Not now",
-                false,
-                Box::new(|ui: &Rc<Ui>| ui.set_look(Look::Ready)),
-            ),
-        );
-        self.set_look(Look::Asking);
-        self.show_notice(question, choices);
+        self.appear();
         self.waiting.set(Some(caller));
-        // The answer is about the request as it was made.
-        self.let_choose(false);
+        self.show_question(Question {
+            title,
+            text,
+            no: self.answer("Not now", |ui| ui.composer.focus()),
+            yes: self.answer(yes, go_on),
+            besides: None,
+        });
     }
 
-    /// A question with buttons. Pressing any of them closes it.
-    fn show_notice(self: &Rc<Self>, question: &str, choices: Vec<Choice>) {
-        self.close_notice();
-        self.notice.style_context().add_class("asking");
-        let text = label(question, "said");
-        text.set_line_wrap(true);
-        text.set_line_wrap_mode(pango::WrapMode::WordChar);
-        text.set_max_width_chars(44);
-        if question.chars().count() < LONG_QUESTION {
-            self.notice.add(&text);
-        } else {
-            let whole = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
-            whole.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-            whole.set_size_request(340, 200);
-            whole.set_overlay_scrolling(false);
-            whole.add(&text);
-            self.notice.add(&whole);
-        }
-        let buttons = row(8);
-        buttons.set_halign(gtk::Align::End);
-        for (name, primary, act) in choices {
-            let choice = button(name, if primary { "primary" } else { "plain" });
-            let act = RefCell::new(Some(act));
-            let ui = Rc::downgrade(self);
-            choice.connect_clicked(move |_| {
-                if let (Some(ui), Some(act)) = (ui.upgrade(), act.take()) {
-                    ui.close_notice();
+    fn answer(self: &Rc<Self>, name: &'static str, act: impl FnOnce(&Rc<Ui>) + 'static) -> Choice {
+        let ui = Rc::downgrade(self);
+        Choice {
+            name,
+            act: Box::new(move || {
+                if let Some(ui) = ui.upgrade() {
                     act(&ui);
                 }
-            });
-            buttons.add(&choice);
+            }),
         }
-        self.notice.add(&buttons);
-        self.notice.show_all();
-        self.window.resize(1, 1);
     }
 
-    fn let_choose(&self, on: bool) {
-        self.ask.set_sensitive(on);
-        self.choices.set_sensitive(on);
+    fn show_question(self: &Rc<Self>, question: Question) {
+        let ui = Rc::downgrade(self);
+        self.asks.show(question, move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.close_question();
+            }
+        });
+        self.lay_out();
     }
 
-    fn close_notice(&self) {
-        self.let_choose(true);
+    fn close_question(&self) {
         self.waiting.set(None);
-        for part in self.notice.children() {
-            self.notice.remove(&part);
-        }
-        self.notice.hide();
-        self.window.resize(1, 1);
+        self.question.take();
+        self.tab.take();
+        self.asks.clear();
+        self.lay_out();
     }
 
-    fn start(self: &Rc<Self>, wanted: Wanted) {
+    fn start(self: &Rc<Self>, wanted: Wanted, caller: Option<Answer>) {
+        let again = wanted.clone();
         let task = Task {
             text: wanted.text.clone(),
             conversation: self.conversation.borrow().past().to_vec(),
+            fast: self
+                .settings
+                .borrow()
+                .fast_for(&wanted.model, &self.codex.borrow()),
             model: wanted.model,
             mode: wanted.mode,
             only_app: wanted.only_app,
             confirm_risky: self.settings.borrow().confirm_risky,
             drive_consent: wanted.mode == Mode::Drive && self.settings.borrow().drive_allowed,
         };
-        self.close_notice();
+        self.close_question();
         self.overlay.clear();
         if !self.worker.run_after(task, HAND_OVER) {
-            if let Some(caller) = wanted.caller {
+            if let Some(caller) = caller {
                 caller.send(Reply::Done {
                     ok: false,
                     text: "Freefall is already working on something".into(),
@@ -698,20 +1053,42 @@ impl Ui {
             }
             return;
         }
-        *self.caller.borrow_mut() = wanted.caller;
-        self.entry.set_text("");
-        self.conversation.borrow_mut().begin(&wanted.text);
-        for old in self.log.children() {
-            if is(&old, "step") {
-                self.log.remove(&old);
-            }
+        if self.composer.text() == wanted.text {
+            self.composer.set_text("");
         }
-        self.add_line(&wanted.text, "you");
+        *self.caller.borrow_mut() = caller;
+        let opens_chat = self.conversation.borrow().is_empty();
+        self.composer.remember(&wanted.text, opens_chat);
+        self.conversation.borrow_mut().begin(&wanted.text);
+        let ui = Rc::downgrade(self);
+        self.thread.begin(&wanted.text, move || {
+            if let Some(ui) = ui.upgrade().filter(|ui| !ui.worker.busy()) {
+                ui.submit(again.clone(), None);
+            }
+        });
         self.over.set(false);
-        self.set_look(Look::Working);
+        self.bar.mark.set(Look::Working);
         self.set_status("Getting ready");
+        self.show_time();
+        self.watching.set(false);
+        self.bar.show_watching(false);
         self.set_collapsed(true);
-        self.window.show();
+        self.appear();
+    }
+
+    fn show_time(self: &Rc<Self>) {
+        let began = Instant::now();
+        self.began.set(Some(began));
+        let ui = Rc::downgrade(self);
+        let tick = move || {
+            let Some(ui) = ui.upgrade().filter(|ui| ui.began.get() == Some(began)) else {
+                return glib::ControlFlow::Break;
+            };
+            ui.bar.time.set_text(&clock(began.elapsed()));
+            glib::ControlFlow::Continue
+        };
+        tick();
+        glib::timeout_add_local(Duration::from_millis(500), tick);
     }
 
     fn tell_caller(&self, text: String) {
@@ -752,10 +1129,9 @@ impl Ui {
                     mode: mode.unwrap_or(settings.mode),
                     model: model.unwrap_or_else(|| settings.model.clone()),
                     only_app: app.map(OnlyApp::Named),
-                    caller: Some(answer),
                 };
                 drop(settings);
-                self.submit(wanted);
+                self.submit(wanted, Some(answer));
                 return;
             }
         }
@@ -766,14 +1142,16 @@ impl Ui {
     pub fn event(self: &Rc<Self>, event: Event) {
         match event {
             Event::Update(update) => self.update(update),
-            Event::Apps(open) => self.fill_apps(open),
+            Event::Apps(open) => self.apps_found(open),
             Event::Idle => {
                 self.worker.done();
-                self.close_notice();
+                self.began.set(None);
+                self.close_question();
                 *self.caller.borrow_mut() = None;
                 self.overlay.clear_after(INK_STAYS);
                 if self.window.is_visible() {
                     self.set_collapsed(false);
+                    self.composer.focus();
                 }
             }
         }
@@ -784,19 +1162,17 @@ impl Ui {
             // The brain says "Listening" once a task is over.
             Update::Status(_) if !self.worker.busy() || self.over.get() => {}
             Update::Status(text) => {
-                if self.question.borrow().is_none() {
-                    self.set_status(&text);
-                }
+                self.set_status(&text);
                 self.tell_caller(text);
             }
             Update::Say(text) => {
                 self.conversation.borrow_mut().said(&text);
-                self.add_line(&text, "said");
+                self.thread.say(&text);
                 self.set_status(&text);
                 self.tell_caller(text);
             }
             Update::Note(text) => {
-                self.add_line(&text, "step");
+                self.thread.step(&text, false);
                 self.tell_caller(text);
             }
             Update::Step {
@@ -810,10 +1186,9 @@ impl Ui {
                     Err(e) => format!("{step}: {}", words::explain(e)),
                 };
                 self.conversation.borrow_mut().did(&text);
-                self.add_line(&text, "step");
-                if self.question.borrow().is_none() {
-                    self.set_status(&text);
-                }
+                self.thread
+                    .step(&words::capitalized(&text), result.is_err());
+                self.set_status(&text);
                 self.tell_caller(format!(
                     "{line} -> {}",
                     result.unwrap_or_else(|e| format!("failed: {e}"))
@@ -821,38 +1196,46 @@ impl Ui {
             }
             Update::Ask {
                 id,
+                purpose,
                 question,
                 seconds,
                 last_step,
-            } => self.ask_user(id, &question, seconds, last_step),
+            } => self.ask_user(id, purpose.as_deref(), &question, seconds, last_step),
             Update::AskOver { id } => {
                 if self.question.borrow().as_deref() == Some(&id) {
-                    self.question.take();
-                    self.close_notice();
-                    self.set_look(Look::Working);
+                    self.close_question();
                 }
             }
             Update::Ink(ink) => {
                 self.overlay.ink(ink);
             }
-            Update::Agent { x, y } => self.overlay.agent(x, y),
+            Update::Agent { x, y, until } => self.overlay.agent(x, y, until),
             Update::Error(text) => {
-                self.add_line(&text, "problem");
+                if words::stopped_by_user(&text) {
+                    self.thread.say(&text);
+                } else {
+                    self.thread.trouble(&text);
+                }
                 self.tell_caller(text);
             }
             Update::Finished { ok, summary } => {
                 self.over.set(true);
-                self.question.take();
-                self.close_notice();
+                self.close_question();
                 self.conversation.borrow_mut().end(ok, &summary);
-                let (look, status) = match ok {
-                    true if summary.trim_end().ends_with('?') => (Look::Asking, "Your turn"),
-                    true => (Look::Ok, "Done"),
-                    false => (Look::Failed, "Not done"),
+                let stopped = words::stopped_by_user(&summary);
+                let (how, look, status) = match ok {
+                    true if summary.trim_end().ends_with('?') => {
+                        (End::Done, Look::Asking, "Your turn")
+                    }
+                    true => (End::Done, Look::Ok, "Done"),
+                    false if stopped => (End::Stopped, Look::Ready, "Stopped"),
+                    false => (End::Failed, Look::Failed, "Not done"),
                 };
-                self.set_look(look);
+                self.header.mark.set(look);
+                self.header.status.set_text(status);
+                self.bar.mark.set(look);
                 self.set_status(status);
-                self.add_line(&summary, if ok { "said" } else { "problem" });
+                self.thread.end(how, &summary);
                 if let Some(caller) = self.caller.take() {
                     caller.send(Reply::Done { ok, text: summary });
                 }
@@ -860,28 +1243,43 @@ impl Ui {
         }
     }
 
-    fn ask_user(self: &Rc<Self>, id: String, question: &str, seconds: f64, last_step: bool) {
-        self.tell_caller(format!("Waiting for you to allow: {question}"));
-        self.set_look(Look::Asking);
+    fn ask_user(
+        self: &Rc<Self>,
+        id: String,
+        purpose: Option<&str>,
+        step: &str,
+        seconds: f64,
+        last_step: bool,
+    ) {
+        self.tell_caller(format!(
+            "Waiting for you to allow: {}",
+            question::in_a_line(purpose, step)
+        ));
         *self.question.borrow_mut() = Some(id.clone());
-        let answer = |reply: Permission| {
+        let reply = |name: &'static str, reply: Permission| {
             let id = id.clone();
-            Box::new(move |ui: &Rc<Ui>| ui.worker.send(Request::Answer { id, reply }))
+            self.answer(name, move |ui| {
+                ui.worker.send(Request::Answer { id, reply });
+            })
         };
-        let mut choices: Vec<Choice> = vec![
-            ("No", false, answer(Permission::No)),
-            ("Allow", true, answer(Permission::Once)),
-        ];
-        if !last_step {
-            let rest: Choice = (
-                "Ask only at the end",
-                false,
-                answer(Permission::UntilLastStep),
-            );
-            choices.insert(1, rest);
-        }
-        self.show_notice(&format!("Freefall wants to {question}."), choices);
-        let end = Instant::now() + Duration::from_secs_f64(seconds.clamp(0.0, 600.0));
+        let (title, text) = question::wording(purpose, step, last_step);
+        self.show_question(Question {
+            title,
+            text,
+            no: reply("No", Permission::No),
+            yes: reply("Allow", Permission::Once),
+            besides: (!last_step).then(|| reply("Ask only at the end", Permission::UntilLastStep)),
+        });
+        let seconds = seconds.clamp(0.0, 600.0);
+        let limit = Duration::from_secs_f64(seconds);
+        let end = Instant::now() + limit;
+        let asked = id.clone();
+        let tab = TabKey::listen(limit, move || {
+            let asked = asked.clone();
+            on_ui(move |ui| ui.tab_pressed(asked));
+        });
+        self.asks.offer_tab(tab.is_some());
+        *self.tab.borrow_mut() = tab;
         let ui = Rc::downgrade(self);
         let tick = move || {
             let Some(ui) = ui.upgrade() else {
@@ -890,14 +1288,54 @@ impl Ui {
             if ui.question.borrow().as_deref() != Some(&id) {
                 return glib::ControlFlow::Break;
             }
-            let left = end
-                .saturating_duration_since(Instant::now())
-                .as_secs_f64()
-                .ceil();
-            ui.set_status(&format!("Your turn: {left:.0} s"));
+            let left = end.saturating_duration_since(Instant::now());
+            ui.asks.set_left(left.as_secs_f64(), seconds);
+            ui.hold_tab();
             glib::ControlFlow::Continue
         };
         tick();
-        glib::timeout_add_local(Duration::from_millis(250), tick);
+        glib::timeout_add_local(Duration::from_millis(100), tick);
+    }
+
+    fn hold_tab(&self) {
+        let mut slot = self.tab.borrow_mut();
+        let Some(tab) = &*slot else {
+            return;
+        };
+        let presses = self.worker.presses();
+        // The keyboard reports Tab before Hyprland has acted on it, so Tab
+        // itself is no reason to let go.
+        let typing = presses.other_within(TYPING) || (!tab.is_held() && presses.tab_within(TYPING));
+        let ready = !typing && self.asks.takes_yes();
+        if !ready {
+            tab.let_go();
+        } else if !tab.hold() {
+            slot.take();
+            self.asks.offer_tab(false);
+        }
+        self.asks.set_tab_ready(ready);
+    }
+
+    /// Hyprland says so. It is a yes when the user's own keyboard agrees, and
+    /// when it was not a part of something they were typing.
+    fn tab_pressed(self: &Rc<Self>, asked: String) {
+        if let Some(tab) = &*self.tab.borrow() {
+            tab.was_pressed();
+        }
+        let ui = Rc::downgrade(self);
+        glib::timeout_add_local_once(CATCH_UP, move || {
+            let Some(ui) = ui.upgrade() else {
+                return;
+            };
+            if ui.question.borrow().as_deref() != Some(&asked) {
+                return;
+            }
+            let presses = ui.worker.presses();
+            if presses.tab_within(SAME_PRESS) && !presses.other_within(TYPING) {
+                ui.asks.say_yes();
+            } else if let Some(tab) = &*ui.tab.borrow() {
+                tab.pass_on();
+            }
+        });
     }
 }

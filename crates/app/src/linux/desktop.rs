@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use freefall_core::abort::{Abort, INTERRUPTED};
@@ -20,6 +21,11 @@ use super::process;
 use super::wayland::{Checks, Wayland};
 
 pub const PANEL_NAMESPACE: &str = "freefall-panel";
+/// The window's thread has the agent's marker on the screen.
+pub static MARKER_SHOWS: AtomicBool = AtomicBool::new(false);
+/// For a marker that is late to go, and then for the screen to show that.
+const MARKER_PATIENCE: Duration = Duration::from_secs(1);
+const REDRAWN: Duration = Duration::from_millis(50);
 const PANEL_COVER: [u8; 3] = [0x2a, 0x2d, 0x36];
 const OPEN_LIMIT: Duration = Duration::from_secs(10);
 const KEYS_AT_ONCE: usize = 10;
@@ -29,6 +35,21 @@ const UNSURE: &str = "input_failed: the app did not say whether it took the text
 const UNTYPABLE: &str = "not_editable: this keyboard layout cannot type that text";
 /// For a file manager to open a window before one it has is looked at.
 const OWN_WINDOW: Duration = Duration::from_millis(1200);
+
+fn wait_for_marker() -> Result<(), String> {
+    if !MARKER_SHOWS.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let end = Instant::now() + MARKER_PATIENCE;
+    while MARKER_SHOWS.load(Ordering::SeqCst) {
+        if Instant::now() >= end {
+            return Err("Freefall's window does not answer".into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(REDRAWN);
+    Ok(())
+}
 
 pub struct Linux {
     hypr: Hypr,
@@ -59,7 +80,7 @@ impl Linux {
             // Without it the agent still works through the keyboard.
             access: Access::connect(abort.clone()).ok(),
             apps: Apps::installed(),
-            binds: hypr.binds(),
+            binds: hypr.binds().unwrap_or_default(),
             hypr,
             layout: None,
             field: None,
@@ -296,6 +317,7 @@ impl Desktop for Linux {
             .into_iter()
             .find(|m| m.id == display as i64)
             .ok_or("that display is gone")?;
+        wait_for_marker()?;
         let picture = self.wayland.capture_screen(&monitor.name)?;
         let (w, h) = sent_size(picture.width as f64, picture.height as f64);
         let mut picture = picture.scaled(w, h);

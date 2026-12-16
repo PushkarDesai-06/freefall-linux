@@ -11,7 +11,7 @@ use crate::brain;
 use crate::linux::access::Access;
 use crate::linux::desktop::Linux;
 use crate::linux::hypr::Hypr;
-use crate::linux::monitor::Monitor;
+use crate::linux::monitor::{Monitor, Presses};
 use crate::linux::wayland::Wayland;
 
 struct Check {
@@ -57,7 +57,7 @@ fn desktop() -> Vec<Check> {
         "NO_AT_BRIDGE=1 is set: GTK 3 apps started with it hide their buttons from Freefall",
     );
     let input = yes(
-        Monitor::watch(Abort::default()).works(),
+        Monitor::watch(Abort::default(), Presses::default()).works(),
         "ok",
         "add yourself to the \"input\" group and log in again: sudo usermod -aG input $USER",
     );

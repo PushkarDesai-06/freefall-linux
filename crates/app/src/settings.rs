@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use freefall_core::protocol::Mode;
 use serde::{Deserialize, Serialize};
 
-use crate::brain;
+use crate::brain::{self, CodexModels};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -18,6 +18,9 @@ pub struct Settings {
     /// The user said that Drive mode may use the mouse and keyboard.
     #[serde(alias = "drive_always")]
     pub drive_allowed: bool,
+    /// Codex fast mode. None: as in the user's Codex settings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_fast: Option<bool>,
     /// Companies the user agreed to send pictures of the screen to.
     pub agreed: Vec<String>,
 }
@@ -25,22 +28,25 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
-            model: MODELS[0].0.into(),
+            model: CLAUDE[0].0.into(),
             mode: Mode::Background,
             confirm_risky: true,
             drive_allowed: false,
+            codex_fast: None,
             agreed: Vec::new(),
         }
     }
 }
 
-pub const MODELS: [(&str, &str); 5] = [
-    ("claude-code:sonnet", "Claude Sonnet"),
-    ("claude-code:opus", "Claude Opus"),
-    ("claude-code:haiku", "Claude Haiku"),
-    ("codex:", "Codex"),
-    ("fake:demo", "Demo (no AI)"),
+/// The choice that leaves the model to the user's Codex settings.
+pub const CODEX: &str = "codex:";
+
+const CLAUDE: [(&str, &str, &str); 3] = [
+    ("claude-code:sonnet", "Sonnet", "Good for most tasks"),
+    ("claude-code:opus", "Opus", "More careful, and slower"),
+    ("claude-code:haiku", "Haiku", "Quick, for simple tasks"),
 ];
+const DEMO: &str = "fake:demo";
 
 pub const MODES: [(Mode, &str, &str); 4] = [
     (
@@ -57,11 +63,95 @@ pub const MODES: [(Mode, &str, &str); 4] = [
     (Mode::DryRun, "Dry run", "Plans the steps, does nothing"),
 ];
 
-pub fn model_name(spec: &str) -> &str {
-    MODELS
-        .iter()
-        .find(|(s, _)| *s == spec)
-        .map_or(spec, |(_, name)| name)
+/// What is known about the Codex models so far.
+#[derive(Debug, Default)]
+pub enum CodexList {
+    #[default]
+    NotAsked,
+    Asked,
+    Found(CodexModels),
+    Failed(String),
+}
+
+impl CodexList {
+    fn found(&self) -> Option<&CodexModels> {
+        match self {
+            CodexList::Found(found) => Some(found),
+            _ => None,
+        }
+    }
+}
+
+/// One entry of the model menu.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Choice {
+    pub spec: String,
+    pub name: String,
+    pub about: String,
+}
+
+/// One part of the model menu.
+#[derive(Debug, PartialEq)]
+pub struct Provider {
+    pub name: &'static str,
+    pub choices: Vec<Choice>,
+    pub has_fast: bool,
+    pub note: Option<String>,
+}
+
+pub fn providers(codex: &CodexList, chosen: &str) -> Vec<Provider> {
+    let choice = |spec: &str, name: &str, about: &str| Choice {
+        spec: spec.into(),
+        name: name.into(),
+        about: about.trim_end_matches('.').into(),
+    };
+    let part = |name, choices| Provider {
+        name,
+        choices,
+        has_fast: false,
+        note: None,
+    };
+    let claude = CLAUDE.map(|(spec, name, about)| choice(spec, name, about));
+    let mut all = vec![
+        part("Claude Code", claude.into()),
+        Provider {
+            has_fast: true,
+            note: match codex {
+                CodexList::Asked => Some("Looking for more models".into()),
+                CodexList::Failed(why) => Some(format!("Cannot list the models: {why}")),
+                _ => None,
+            },
+            ..part("Codex", codex_choices(codex.found(), choice))
+        },
+        part("Without AI", vec![choice(DEMO, "Demo", "Only for Dry run")]),
+    ];
+    let listed = |p: &Provider| p.choices.iter().any(|c| c.spec == chosen);
+    if !all.iter().any(listed) {
+        match chosen.strip_prefix(CODEX) {
+            Some(name) => all[1].choices.push(choice(chosen, name, "")),
+            None => all.push(part("Your own", vec![choice(chosen, chosen, "")])),
+        }
+    }
+    all
+}
+
+fn codex_choices(
+    found: Option<&CodexModels>,
+    choice: impl Fn(&str, &str, &str) -> Choice,
+) -> Vec<Choice> {
+    let models = found.map_or(&[][..], |f| &f.models);
+    let own = found.and_then(|f| f.default.as_ref()).map(|id| {
+        let listed = models.iter().find(|m| m.id == *id);
+        listed.map_or(id, |m| &m.name)
+    });
+    let default = match own {
+        Some(name) => format!("{name}, as in your Codex settings"),
+        None => "As in your Codex settings".into(),
+    };
+    let each = models.iter();
+    std::iter::once(choice(CODEX, "Default", &default))
+        .chain(each.map(|m| choice(&format!("{CODEX}{}", m.id), &m.name, &m.about)))
+        .collect()
 }
 
 /// Who receives pictures of the screen, going by the name of the model.
@@ -149,10 +239,58 @@ impl Settings {
         std::fs::rename(&part, &path).map_err(failed)
     }
 
+    /// Is fast mode on for Codex? None while that is not known, or when no
+    /// model has it.
+    pub fn fast(&self, codex: &CodexList) -> Option<bool> {
+        let found = codex.found()?;
+        let any = found.models.iter().any(|m| m.fast);
+        any.then(|| self.codex_fast.unwrap_or(found.fast))
+    }
+
+    /// The fast mode to ask for with `model`: on only when it is known to have
+    /// one. None leaves it to the user's Codex settings.
+    pub fn fast_for(&self, model: &str, codex: &CodexList) -> Option<bool> {
+        match (self.codex_fast?, codex.found()) {
+            (true, None) => None,
+            (on, _) => Some(on && has_fast(model, codex)),
+        }
+    }
+
+    /// The chosen model in a few words.
+    pub fn model_label(&self, codex: &CodexList) -> String {
+        let name = providers(codex, &self.model).into_iter().find_map(|p| {
+            let choice = p.choices.into_iter().find(|c| c.spec == self.model)?;
+            Some(match p.name {
+                "Claude Code" => format!("Claude {}", choice.name),
+                "Codex" if choice.spec == CODEX => "Codex default".into(),
+                _ => choice.name,
+            })
+        });
+        let name = name.unwrap_or_else(|| self.model.clone());
+        if self.runs_fast(codex) {
+            format!("{name}, fast")
+        } else {
+            name
+        }
+    }
+
+    fn runs_fast(&self, codex: &CodexList) -> bool {
+        has_fast(&self.model, codex) && self.fast(codex) == Some(true)
+    }
+
     /// The company still to be agreed to before anything is sent.
     pub fn must_agree(&self, model: &str) -> Option<String> {
         recipient(model).filter(|name| !self.agreed.contains(name))
     }
+}
+
+fn has_fast(model: &str, codex: &CodexList) -> bool {
+    let (Some(id), Some(found)) = (model.strip_prefix(CODEX), codex.found()) else {
+        return false;
+    };
+    let id = Some(id).filter(|id| !id.is_empty());
+    let id = id.or(found.default.as_deref());
+    found.models.iter().any(|m| m.fast && Some(&*m.id) == id)
 }
 
 #[cfg(test)]
@@ -169,6 +307,66 @@ mod tests {
         assert_eq!(asks(&s, "claude-code:opus").as_deref(), Some("Anthropic"));
         assert_eq!(company("Claude:x").as_deref(), Some("Anthropic"));
         assert_eq!(asks(&s, "fake:demo"), None);
+    }
+
+    fn codex_list() -> CodexList {
+        let json = r#"{"default": "b-2", "fast": true, "models": [
+            {"id": "a-1", "name": "A 1", "about": "The first.", "fast": true},
+            {"id": "b-2", "name": "B 2", "about": "", "fast": true},
+            {"id": "c-3", "name": "C 3", "about": "", "fast": false}]}"#;
+        CodexList::Found(serde_json::from_str(json).unwrap())
+    }
+
+    fn with_model(model: &str) -> Settings {
+        Settings {
+            model: model.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn models_are_grouped_by_provider() {
+        let shown = |codex: &CodexList, chosen: &str| -> Vec<String> {
+            let names = |p: Provider| {
+                let names: Vec<String> = p.choices.into_iter().map(|c| c.name).collect();
+                format!("{}: {}", p.name, names.join(", "))
+            };
+            providers(codex, chosen).into_iter().map(names).collect()
+        };
+        let claude = "Claude Code: Sonnet, Opus, Haiku";
+        let demo = "Without AI: Demo";
+        let all = shown(&codex_list(), "codex:a-1");
+        assert_eq!(all, [claude, "Codex: Default, A 1, B 2, C 3", demo]);
+        // A choice never disappears, whatever Codex says or before it did.
+        let early = shown(&CodexList::Asked, "codex:a-1");
+        assert_eq!(early, [claude, "Codex: Default, a-1", demo]);
+        let own = shown(&CodexList::NotAsked, "ollama:x");
+        assert_eq!(own, [claude, "Codex: Default", demo, "Your own: ollama:x"]);
+        let codex = &providers(&codex_list(), "codex:")[1];
+        assert_eq!(codex.choices[0].about, "B 2, as in your Codex settings");
+        assert_eq!(codex.choices[1].about, "The first");
+    }
+
+    #[test]
+    fn fast_mode_follows_codex_until_it_is_chosen() {
+        let list = codex_list();
+        let mut s = with_model("codex:");
+        assert_eq!(s.fast(&CodexList::Asked), None);
+        assert_eq!(s.fast(&list), Some(true));
+        assert_eq!(s.model_label(&list), "Codex default, fast");
+        s.codex_fast = Some(false);
+        assert_eq!(s.fast(&list), Some(false));
+        assert_eq!(s.model_label(&list), "Codex default");
+        assert_eq!(with_model("codex:a-1").model_label(&list), "A 1, fast");
+        assert_eq!(with_model("codex:c-3").model_label(&list), "C 3");
+        s.codex_fast = Some(true);
+        assert_eq!(s.fast_for("codex:a-1", &list), Some(true));
+        assert_eq!(s.fast_for("codex:c-3", &list), Some(false));
+        assert_eq!(s.fast_for("codex:c-3", &CodexList::Asked), None);
+        assert_eq!(
+            with_model("claude-code:opus").model_label(&list),
+            "Claude Opus"
+        );
     }
 
     #[test]

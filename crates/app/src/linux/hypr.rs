@@ -220,6 +220,11 @@ impl Hypr {
         }
     }
 
+    /// What happens in Hyprland, one line each.
+    pub fn events(&self) -> std::io::Result<UnixStream> {
+        UnixStream::connect(self.socket.with_file_name(".socket2.sock"))
+    }
+
     pub fn uses_lua(&self) -> bool {
         self.request("/eval local _ = 1")
             .is_ok_and(|a| a.trim() == "ok")
@@ -278,8 +283,8 @@ impl Hypr {
         process::of(u32::try_from(self.active_client()?.pid).ok()?)
     }
 
-    pub fn binds(&self) -> Vec<Bind> {
-        self.json("binds").unwrap_or_default()
+    pub fn binds(&self) -> Result<Vec<Bind>, String> {
+        self.json("binds")
     }
 
     pub fn cursor(&self) -> Option<(f64, f64)> {

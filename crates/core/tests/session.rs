@@ -961,6 +961,96 @@ fn held_keys_are_taken_up_again_after_the_question() {
 }
 
 #[test]
+fn the_question_names_the_keys_that_are_held() {
+    let question = |t: &Test| match t.seen.last() {
+        Some(Update::Ask { question, .. }) => question.clone(),
+        other => panic!("{other:?}"),
+    };
+    let mut t = Test::started(Mode::Drive, screen());
+    assert!(t.line("hold shift").is_ok());
+    t.send_line("click 250 120 left", None);
+    assert_eq!(t.result(), None);
+    assert_eq!(question(&t), "press “Send” while holding Shift");
+
+    for (step, asked) in [
+        ("press return", "press “Send”"),
+        ("press ctrl+return", "press “Send” with Ctrl+Enter"),
+        ("press ctrl+space", "press “Send” with Ctrl+Space"),
+    ] {
+        let mut t = Test::started(Mode::Drive, screen());
+        t.state.borrow_mut().focused = Some(Handle("send".into()));
+        t.send_line(step, None);
+        assert_eq!(t.result(), None);
+        assert_eq!(question(&t), asked);
+    }
+
+    for (step, asked) in [
+        ("press return", "press “Send” with Ctrl+Enter"),
+        ("press space", "press “Send” with Ctrl+Space"),
+    ] {
+        let mut t = Test::started(Mode::Drive, screen());
+        t.state.borrow_mut().focused = Some(Handle("send".into()));
+        assert!(t.line("hold ctrl").is_ok());
+        assert_eq!(brain_asks(&mut t, 1, step), None);
+        assert_eq!(question(&t), asked, "the brain asks");
+
+        let mut t = Test::started(Mode::Drive, screen());
+        t.state.borrow_mut().focused = Some(Handle("send".into()));
+        assert!(t.line("hold ctrl").is_ok());
+        t.send_line(step, None);
+        assert_eq!(t.result(), None);
+        assert_eq!(question(&t), asked, "the app asks");
+    }
+
+    let mut t = Test::started(Mode::Drive, screen());
+    assert_eq!(brain_asks(&mut t, 1, "press delete (held: shift)"), None);
+    assert_eq!(question(&t), "press Delete while holding Shift");
+    t.state.borrow_mut().elements[2].name = "Search the web".into();
+    t.state.borrow_mut().focused = Some(Handle("body".into()));
+    let step = "press return (held: ctrl)";
+    assert_eq!(brain_asks(&mut t, 2, step), None, "no plain search");
+}
+
+#[test]
+fn a_yes_to_a_button_is_no_yes_to_the_field_that_took_the_focus() {
+    for mode in [Mode::Background, Mode::Drive] {
+        let mut t = Test::started(mode, screen());
+        t.state.borrow_mut().focused = Some(Handle("send".into()));
+        assert_eq!(brain_asks(&mut t, 1, "press return"), None);
+        t.session.answer("k1", true).unwrap();
+        t.state.borrow_mut().focused = Some(Handle("body".into()));
+        t.log();
+        assert_eq!(t.line("press return"), err("stale_target"));
+        assert!(t.log().is_empty());
+    }
+}
+
+#[test]
+fn asking_only_at_the_end_does_not_stretch_a_yes_to_another_button() {
+    for mode in [Mode::Background, Mode::Drive] {
+        let mut t = Test::started(mode, screen());
+        assert_eq!(brain_asks(&mut t, 1, "click 600 120 left"), None);
+        t.session.allow_all("k1").unwrap();
+        t.state.borrow_mut().focused = Some(Handle("send".into()));
+        assert_eq!(brain_asks(&mut t, 2, "press return"), None);
+        t.session.answer("k2", true).unwrap();
+        t.state.borrow_mut().focused = Some(Handle("save".into()));
+        t.commands = 1;
+        t.log();
+        t.send_line("press return", None);
+        assert_eq!(t.result(), None, "that yes was for Send");
+        assert!(matches!(
+            t.seen.last(),
+            Some(Update::Ask {
+                last_step: true,
+                ..
+            })
+        ));
+        assert!(t.log().is_empty());
+    }
+}
+
+#[test]
 fn another_window_with_the_same_address_gets_no_keys() {
     let mut t = Test::started(Mode::Background, screen());
     t.state.borrow_mut().windows[0] = window(1, 30, "Chat", RECT);
@@ -1064,10 +1154,17 @@ fn an_announced_step_asks_even_when_the_button_looks_harmless() {
         "purpose": "add Ada to the guest list.", "countdown_s": 60});
     t.emit("confirm.request", ask);
     t.pump();
-    let words = "add Ada to the guest list: press “Add guest”";
-    assert!(
-        matches!(t.seen.last(), Some(Update::Ask { question, last_step: true, .. }) if question == words)
-    );
+    let Some(Update::Ask {
+        purpose,
+        question,
+        last_step: true,
+        ..
+    }) = t.seen.last()
+    else {
+        panic!("no question");
+    };
+    assert_eq!(purpose.as_deref(), Some("add Ada to the guest list."));
+    assert_eq!(question, "press “Add guest”");
     t.session.answer("k", true).unwrap();
     assert!(t.line("click 150 120 left").is_ok());
 }
