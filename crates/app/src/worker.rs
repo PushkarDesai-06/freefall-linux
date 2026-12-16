@@ -9,7 +9,7 @@ use std::time::Duration;
 use freefall_core::abort::{Abort, INTERRUPTED, StopReason};
 use freefall_core::desktop::{Desktop, Process, Window};
 use freefall_core::privacy::Scope;
-use freefall_core::protocol::Mode;
+use freefall_core::protocol::{Exchange, Mode};
 use freefall_core::session::{Config, Session, Update};
 use freefall_core::transport::WsTransport;
 use freefall_core::words;
@@ -49,6 +49,8 @@ impl OnlyApp {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Task {
     pub text: String,
+    /// What was asked and answered before.
+    pub conversation: Vec<Exchange>,
     pub model: String,
     pub mode: Mode,
     /// The only app the agent may see and use.
@@ -365,7 +367,7 @@ impl Worker {
         let drives = task.mode == Mode::Drive;
         session.desktop.drive(drives.then(|| monitor.hands()));
         session.look_at(display);
-        session.ask(&task.text)
+        session.go_on(&task.text, &task.conversation)
     }
 
     fn desktop(&mut self) -> Result<&mut Linux, String> {

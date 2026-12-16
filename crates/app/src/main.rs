@@ -16,6 +16,7 @@ Freefall: ask for something and it works your apps.
       --mode MODE           background, drive, guide or dry-run
       --app NAME            let it see and use only this app
       --model SPEC          codex:, claude-code:sonnet, ...
+  freefall new              start a new chat: forget what was said so far
   freefall stop             stop what it is doing
   freefall quit             close it
   freefall doctor           check what works on this computer
@@ -32,6 +33,7 @@ fn main() -> ExitCode {
         ["--hidden"] => open(Call::Show, false),
         ["stop"] => tell(Call::Stop),
         ["quit"] => tell(Call::Quit),
+        ["new"] => tell(Call::New),
         ["ask", ref rest @ ..] => match parse_ask(rest) {
             Ok(call) => ask(call),
             Err(e) => fail(&e),

@@ -7,6 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use freefall_core::conversation::Conversation;
 use freefall_core::protocol::Mode;
 use freefall_core::session::Update;
 use freefall_core::words;
@@ -77,7 +78,6 @@ type Choice = (&'static str, bool, Box<dyn FnOnce(&Rc<Ui>)>);
 pub struct Ui {
     worker: Handle,
     settings: RefCell<Settings>,
-    /// Drive mode was allowed since the app started.
     caller: RefCell<Option<Answer>>,
     question: RefCell<Option<String>>,
     /// A task that waits for the user to agree: who asked for it, if it came
@@ -85,6 +85,7 @@ pub struct Ui {
     waiting: Cell<Option<Option<u64>>>,
     /// The apps in the picker, in its order after "Whole screen".
     open_apps: RefCell<Vec<OpenApp>>,
+    conversation: RefCell<Conversation>,
     overlay: Overlay,
     window: gtk::Window,
     card: gtk::Box,
@@ -93,6 +94,7 @@ pub struct Ui {
     brand: gtk::Label,
     status: gtk::Label,
     stop: gtk::Button,
+    new_chat: gtk::Button,
     close: gtk::Button,
     notice: gtk::Box,
     scroll: gtk::ScrolledWindow,
@@ -123,6 +125,10 @@ fn button(text: &str, class: &str) -> gtk::Button {
     let button = gtk::Button::with_label(text);
     button.style_context().add_class(class);
     button
+}
+
+fn is(line: &gtk::Widget, class: &str) -> bool {
+    line.style_context().has_class(class)
 }
 
 fn row(spacing: i32) -> gtk::Box {
@@ -165,6 +171,7 @@ impl Ui {
             question: RefCell::default(),
             waiting: Cell::default(),
             open_apps: RefCell::default(),
+            conversation: RefCell::default(),
             overlay: Overlay::new(),
             window,
             card: gtk::Box::new(gtk::Orientation::Vertical, 10),
@@ -173,6 +180,7 @@ impl Ui {
             brand: label("Freefall", "brand"),
             status,
             stop: button("Stop", "stop"),
+            new_chat: button("New chat", "flat"),
             close: button("Hide", "flat"),
             notice: gtk::Box::new(gtk::Orientation::Vertical, 8),
             scroll: gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE),
@@ -202,6 +210,7 @@ impl Ui {
         self.top.add(&self.brand);
         self.top.add(&self.status);
         self.top.add(&self.stop);
+        self.top.add(&self.new_chat);
         self.top.add(&self.close);
         self.notice.style_context().add_class("notice");
         self.log.style_context().add_class("log");
@@ -210,7 +219,6 @@ impl Ui {
         self.scroll.set_propagate_natural_height(true);
         self.scroll.set_max_content_height(LOG_HEIGHT);
         self.scroll.add(&self.log);
-        self.entry.set_placeholder_text(Some("What should I do?"));
         self.entry.set_hexpand(true);
         self.ask.add(&self.entry);
         let go = button("Go", "primary");
@@ -241,6 +249,32 @@ impl Ui {
         self.notice.hide();
         self.scroll.hide();
         self.stop.hide();
+        self.show_where_we_are();
+    }
+
+    /// Is this the start of a conversation, or in the middle of one?
+    fn show_where_we_are(&self) {
+        let fresh = self.conversation.borrow().is_empty();
+        self.new_chat.set_visible(!fresh && !self.collapsed.get());
+        self.entry.set_placeholder_text(Some(if fresh {
+            "What should I do?"
+        } else {
+            "Reply, or ask for something else"
+        }));
+    }
+
+    fn start_new_chat(&self) {
+        self.conversation.borrow_mut().clear();
+        self.log.foreach(|line| self.log.remove(line));
+        self.scroll.hide();
+        if !self.worker.busy() {
+            self.forget_waiting();
+            self.overlay.clear();
+            self.set_look(Look::Ready);
+            self.set_status("What should I do?");
+        }
+        self.show_where_we_are();
+        self.window.resize(1, 1);
     }
 
     fn connect(self: &Rc<Self>) {
@@ -256,6 +290,11 @@ impl Ui {
         self.entry.connect_activate(move |_| submit());
         let stop = on(|ui| ui.stop());
         self.stop.connect_clicked(move |_| stop());
+        let new_chat = on(|ui| {
+            ui.start_new_chat();
+            ui.entry.grab_focus();
+        });
+        self.new_chat.connect_clicked(move |_| new_chat());
         let hide = on(Ui::hide);
         self.close.connect_clicked(move |_| hide());
         let escape = on(Ui::hide);
@@ -396,8 +435,13 @@ impl Ui {
 
     fn add_line(&self, text: &str, class: &str) {
         // The answer often comes twice: once said, once as the summary.
-        let said = |w: gtk::Widget| w.downcast::<gtk::Label>().is_ok_and(|l| l.text() == text);
-        if matches!(class, "said" | "problem") && self.log.children().into_iter().any(said) {
+        let so_far = self.log.children();
+        let mut this_time = so_far.iter().rev().take_while(|line| !is(line, "you"));
+        let says_it = |line: &gtk::Widget| {
+            let line = line.downcast_ref::<gtk::Label>();
+            line.is_some_and(|line| line.text() == text)
+        };
+        if matches!(class, "said" | "problem") && this_time.any(says_it) {
             return;
         }
         let line = label(text, class);
@@ -435,9 +479,13 @@ impl Ui {
     }
 
     fn toggle(self: &Rc<Self>) {
-        if self.window.is_visible() && !self.worker.busy() {
+        if !self.window.is_visible() || self.worker.busy() {
+            self.show()
+        } else if self.window.is_active() {
             self.hide()
         } else {
+            // It gets the keyboard only when it appears.
+            self.window.hide();
             self.show()
         }
     }
@@ -468,6 +516,7 @@ impl Ui {
         for part in [&self.ask, &self.choices] {
             part.set_visible(!small);
         }
+        self.show_where_we_are();
         self.hint.set_visible(!small);
         self.stop.set_visible(small);
         self.scroll
@@ -527,7 +576,7 @@ impl Ui {
                 None => "pictures of your screen and the text of the app you are using".into(),
             };
             let question = format!(
-                "While it works, Freefall sends {seen} to {company}, along with what you ask."
+                "While it works, Freefall sends {seen} to {company}, along with your conversation."
             );
             let agree: Choice = (
                 "Agree",
@@ -631,6 +680,7 @@ impl Ui {
     fn start(self: &Rc<Self>, wanted: Wanted) {
         let task = Task {
             text: wanted.text.clone(),
+            conversation: self.conversation.borrow().past().to_vec(),
             model: wanted.model,
             mode: wanted.mode,
             only_app: wanted.only_app,
@@ -650,8 +700,11 @@ impl Ui {
         }
         *self.caller.borrow_mut() = wanted.caller;
         self.entry.set_text("");
+        self.conversation.borrow_mut().begin(&wanted.text);
         for old in self.log.children() {
-            self.log.remove(&old);
+            if is(&old, "step") {
+                self.log.remove(&old);
+            }
         }
         self.add_line(&wanted.text, "you");
         self.over.set(false);
@@ -676,6 +729,7 @@ impl Ui {
             Call::Show => self.show(),
             Call::Toggle => self.toggle(),
             Call::Stop => self.stop(),
+            Call::New => self.start_new_chat(),
             Call::Quit => {
                 self.quitting.set(true);
                 self.worker.stop();
@@ -736,6 +790,7 @@ impl Ui {
                 self.tell_caller(text);
             }
             Update::Say(text) => {
+                self.conversation.borrow_mut().said(&text);
                 self.add_line(&text, "said");
                 self.set_status(&text);
                 self.tell_caller(text);
@@ -754,6 +809,7 @@ impl Ui {
                     Ok(_) => step,
                     Err(e) => format!("{step}: {}", words::explain(e)),
                 };
+                self.conversation.borrow_mut().did(&text);
                 self.add_line(&text, "step");
                 if self.question.borrow().is_none() {
                     self.set_status(&text);
@@ -787,8 +843,14 @@ impl Ui {
                 self.over.set(true);
                 self.question.take();
                 self.close_notice();
-                self.set_look(if ok { Look::Ok } else { Look::Failed });
-                self.set_status(if ok { "Done" } else { "Not done" });
+                self.conversation.borrow_mut().end(ok, &summary);
+                let (look, status) = match ok {
+                    true if summary.trim_end().ends_with('?') => (Look::Asking, "Your turn"),
+                    true => (Look::Ok, "Done"),
+                    false => (Look::Failed, "Not done"),
+                };
+                self.set_look(look);
+                self.set_status(status);
                 self.add_line(&summary, if ok { "said" } else { "problem" });
                 if let Some(caller) = self.caller.take() {
                     caller.send(Reply::Done { ok, text: summary });

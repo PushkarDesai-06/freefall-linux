@@ -49,10 +49,16 @@ hl.bind("SUPER + A", hl.dsp.exec_cmd("~/.local/bin/freefall toggle"))
 stops it as well. Freefall watches for this in `/dev/input`, which your user can read only as a member of
 the `input` group; without that the two modes that act are refused.
 
-From a terminal:
+Freefall remembers the conversation, so you can go on with "now do the same for Bob" or "undo that", also after
+changing the mode, app or model. It may ask you something back; your next message answers it. Press "New chat" to
+start over. The conversation is kept in memory only and is gone when Freefall quits.
+
+From a terminal, in the same conversation:
 
 ```sh
 freefall ask "add a guest called Ada" --app "Google Chrome"
+freefall ask "and one called Bob"
+freefall new
 freefall ask "where do I change the theme?" --mode guide
 freefall stop
 ```
@@ -60,7 +66,7 @@ freefall stop
 ## What leaves your computer
 
 While it works, pictures of the screen (or of the one app you picked), the names of that app's buttons and
-fields, and what you typed go to the company of the model you chose: OpenAI for Codex, Anthropic for
+fields, and your conversation with Freefall go to the company of the model you chose: OpenAI for Codex, Anthropic for
 Claude. Freefall asks before the first time for each. Nothing is sent while it is idle, and passwords in
 password fields are left out of the text. They can still show in a picture if the app shows them.
 

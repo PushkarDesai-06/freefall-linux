@@ -53,7 +53,13 @@ window.freefall { background: transparent; }
 .card button.flat:hover { background-color: #2C303A; }
 .card combobox button { padding: 2px 10px; font-size: 12px; }
 
-.card .you { color: #A3A9B5; }
+.card .you {
+  color: #F2F3F5;
+  background-color: #2C303A;
+  border-radius: 10px;
+  margin-top: 6px;
+  padding: 5px 10px;
+}
 .card .said { color: #F2F3F5; }
 .card .step { color: #A3A9B5; font-size: 12px; }
 .card .problem { color: #FF8FA3; }

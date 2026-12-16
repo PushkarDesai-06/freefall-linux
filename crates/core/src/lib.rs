@@ -2,6 +2,7 @@
 //! every rule in it can be tested with fakes.
 
 pub mod abort;
+pub mod conversation;
 pub mod desktop;
 pub mod fakes;
 pub mod lines;

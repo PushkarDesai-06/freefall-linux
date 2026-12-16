@@ -11,7 +11,7 @@ from io import BytesIO
 
 from PIL import Image
 
-from .. import instant
+from .. import conversation, instant
 from ..brain import BrainConfig
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
@@ -27,7 +27,6 @@ from .dispatch import DryRunOnly, SessionBrain, WireGate, WireSink, scripted
 
 HEADER = struct.Struct(">BdI")
 MODES = {"dry-run", "background", "drive", "guide"}
-GUIDE_HISTORY = 6  # earlier question/answer pairs a Guide follow-up sees
 MAX_FRAME_PIXELS = 16_000_000
 MAX_TASK_CHARS = 8_000
 FRAME_META = ("display", "scale", "changed_rect", "region", "windows")
@@ -71,7 +70,7 @@ class Session:
         self.capture_mode = "screen"
         self.confirmations = cfg.confirmations
         self.elements = ElementStore()
-        self.guide_history = []  # Guide mode: (question, what was said and shown), oldest first
+        self.conversation = []  # what came before the current request, oldest first
         self.last_scroll = None  # (time, dx, dy) of the last scroll that ran: "again"
         self.telemetry = None
         if cfg.log_sessions:
@@ -193,6 +192,9 @@ class Session:
             case "media.frame.meta":
                 self.frame_meta(d)
             case "input.text.append":
+                before = conversation.parse(d.get("conversation", []))
+                self.idle()
+                self.conversation = before
                 await self.start(d["text"])
             case "client.state":
                 await self.client_state(d)
@@ -282,10 +284,9 @@ class Session:
             b.hints.append(f"This session sees and acts in one app only: {self.target_app}")
         if front := self.state.get("frontmost_app"):
             b.hints.append(f"Active app (untrusted): {str(front)[:120]!r}")
-        if guide and self.guide_history:
-            b.hints.append("Earlier in this conversation (oldest first):\n" + "\n".join(
-                f"- User asked: {q!r}; you answered: {a}" for q, a in self.guide_history[-GUIDE_HISTORY:]
-            ))
+        if self.conversation:
+            b.hints.append(conversation.prompt(self.conversation))
+            b.meaning = lambda task: conversation.meaning(task, self.conversation)
         return b
 
     def idle(self):
@@ -348,10 +349,6 @@ class Session:
         await self.label("Thinking")
         await self.fresh()
         result = await b.run(t.title)
-        if b.cfg.guide:
-            shown = "; ".join(b.confirmed)
-            self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
-            del self.guide_history[:-GUIDE_HISTORY]
         if result.status == "done":
             self.tasks.note(result.summary or "done", t.id)
             return

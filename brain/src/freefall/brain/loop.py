@@ -139,6 +139,7 @@ class Brain:
         self.confirmed: list[str] = []
         self.feedback: list[str] = []
         self.hints: list[str] = []
+        self.meaning: Callable[[str], str] = lambda task: task  # with what a follow-up refers to
         self.timings: list[ActionTiming] = []
         self.extra_images: list[Frame] = []
         self.interrupted = asyncio.Event()
@@ -263,7 +264,7 @@ class Brain:
             self._done_summary = cmd.args["text"] or "done"
 
         if assessment is None:
-            context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+            context = f"Task: {self.meaning(self.task)}\nRecent: {'; '.join(self.confirmed[-4:])}"
             assessment = asyncio.ensure_future(self.gate.assess(cmd, frame, context))
         verdict: Verdict = await self.gate.finalize(cmd, await assessment)
         timing.extra["verdict"] = verdict.action
@@ -454,7 +455,7 @@ class Brain:
                     line_done_t=now,
                 )
                 self.print(f"cmd {turn}.{n_cmds}  {p.raw}")
-                context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+                context = f"Task: {self.meaning(self.task)}\nRecent: {'; '.join(self.confirmed[-4:])}"
                 assessment = asyncio.create_task(self.gate.assess(p, frame, context))
                 assessments.append(assessment)
                 queue.put_nowait((p, t, assessment))

@@ -118,6 +118,22 @@ pub struct SessionCreate {
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct Exchange {
+    pub user: String,
+    pub did: String,
+    pub answer: String,
+    /// False when it was stopped or failed.
+    pub ok: bool,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct InputTextAppend<'a> {
+    pub text: &'a str,
+    #[serde(skip_serializing_if = "<[Exchange]>::is_empty")]
+    pub conversation: &'a [Exchange],
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct FrameMeta {
     pub seq: u32,
     pub width: u32,

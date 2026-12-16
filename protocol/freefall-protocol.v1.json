@@ -112,8 +112,15 @@
     "InputTextAppend": {
       "x-events": ["input.text.append"], "x-direction": "client-to-brain",
       "type": "object", "required": ["text"], "additionalProperties": false,
-      "properties": {"text": {"type": "string"}},
-      "examples": [{"text": "show me a dry run"}]
+      "properties": {
+        "text": {"type": "string"},
+        "conversation": {"type": "array", "items": {"$ref": "#/$defs/Exchange"}, "description": "What was asked and answered before, oldest first. The app keeps it."}
+      },
+      "examples": [{"text": "show me a dry run"}, {"text": "and Bob too", "conversation": [{"user": "add Ada", "did": "type “Ada”", "answer": "Added Ada.", "ok": true}]}]
+    },
+    "Exchange": {
+      "type": "object", "required": ["user", "did", "answer", "ok"], "additionalProperties": false,
+      "properties": {"user": {"type": "string"}, "did": {"type": "string"}, "answer": {"type": "string"}, "ok": {"type": "boolean"}}
     },
     "CommandResults": {
       "x-events": ["computer.command.results"], "x-direction": "client-to-brain",

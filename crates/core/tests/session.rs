@@ -8,7 +8,7 @@ use freefall_core::abort::{Abort, StopReason};
 use freefall_core::desktop::{Handle, Process, Rect, WindowId};
 use freefall_core::fakes::{FakeDesktop, State, element, window};
 use freefall_core::privacy::Scope;
-use freefall_core::protocol::Mode;
+use freefall_core::protocol::{Exchange, Mode};
 use freefall_core::session::{Config, Ink, Session, Update};
 use freefall_core::transport::{MemTransport, Transport, mem_pair};
 use serde_json::{Value, json};
@@ -1045,4 +1045,23 @@ fn allowing_the_whole_task_ends_with_the_task() {
     t.commands = 9;
     t.send_line("click 250 120 left", None);
     assert_eq!(t.result(), None, "a new task asks again");
+}
+
+#[test]
+fn a_follow_up_carries_the_conversation() {
+    let mut t = Test::new(Mode::Background, screen());
+    let before = Exchange {
+        user: "add Ada".into(),
+        did: "click “Add”".into(),
+        answer: "Added Ada.".into(),
+        ok: true,
+    };
+    t.session.go_on("and Bob", &[before]).unwrap();
+    let sent = t.sent();
+    let (_, said) = sent
+        .iter()
+        .find(|(kind, _)| kind == "input.text.append")
+        .unwrap();
+    assert_eq!(said["text"], "and Bob");
+    assert_eq!(said["conversation"][0]["answer"], "Added Ada.");
 }

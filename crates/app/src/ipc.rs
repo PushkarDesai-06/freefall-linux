@@ -24,6 +24,7 @@ pub enum Call {
     Toggle,
     Stop,
     Quit,
+    New,
     Ask {
         text: String,
         mode: Option<Mode>,

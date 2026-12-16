@@ -322,6 +322,11 @@ impl<T: Transport, D: Desktop> Session<T, D> {
     /// Start a task. The brain sees a fresh frame before it reads the text.
     /// The caller clears the abort flag when the user asks.
     pub fn ask(&mut self, text: &str) -> Result<(), String> {
+        self.go_on(text, &[])
+    }
+
+    /// The same, as the next message of a conversation.
+    pub fn go_on(&mut self, text: &str, conversation: &[Exchange]) -> Result<(), String> {
         if self.running {
             return Err("still working on the last request".into());
         }
@@ -360,7 +365,8 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         // Stop may have been pressed while this was getting ready.
         self.abort.check()?;
         self.running = true;
-        self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+        let said = InputTextAppend { text, conversation };
+        self.send(ev::INPUT_TEXT_APPEND, &said)
     }
 
     fn aim_at(&mut self, window: Option<&Window>) {

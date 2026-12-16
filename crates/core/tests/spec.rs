@@ -98,6 +98,20 @@ fn everything_the_app_sends_fits_the_spec() {
             confirmations: true,
         },
     );
+    let before = [Exchange {
+        user: "add Ada".into(),
+        did: String::new(),
+        answer: "Added Ada.".into(),
+        ok: true,
+    }];
+    for conversation in [&before[..], &[]] {
+        let text = "and Bob";
+        fits(
+            &s,
+            "InputTextAppend",
+            &InputTextAppend { text, conversation },
+        );
+    }
     fits(
         &s,
         "FrameMeta",
