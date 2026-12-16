@@ -6,6 +6,7 @@ mod icons;
 mod mark;
 mod menu;
 mod overlay;
+mod place;
 mod question;
 mod thread;
 
@@ -92,6 +93,7 @@ pub struct Ui {
     codex: RefCell<CodexList>,
     overlay: Overlay,
     window: gtk::Window,
+    position: place::Position,
     card: gtk::Box,
     bar: Bar,
     header: Header,
@@ -350,12 +352,13 @@ impl Ui {
         window.set_namespace(PANEL_NAMESPACE);
         window.set_layer(Layer::Overlay);
         window.set_anchor(Edge::Bottom, true);
-        window.set_layer_shell_margin(Edge::Bottom, 28);
+        window.set_layer_shell_margin(Edge::Bottom, place::FROM_BOTTOM);
         window.set_resizable(false);
         overlay::see_through(&window);
 
         let ui = Rc::new(Ui {
             worker,
+            position: place::Position::new(settings.place),
             settings: RefCell::new(settings),
             caller: RefCell::default(),
             question: RefCell::default(),
@@ -395,7 +398,18 @@ impl Ui {
         ui
     }
 
-    fn arrange(&self) {
+    fn arrange(self: &Rc<Self>) {
+        for row in [&self.footer.view, &self.bar.view] {
+            let grip = self.grip();
+            row.add(&grip);
+            row.reorder_child(&grip, 0);
+        }
+        let weak = Rc::downgrade(self);
+        self.window.connect_size_allocate(move |_, _| {
+            if let Some(ui) = weak.upgrade() {
+                ui.position.apply(&ui.window);
+            }
+        });
         self.card.style_context().add_class("card");
         self.welcome.style_context().add_class("welcome");
         for chip in [&self.mode, &self.sight, &self.model] {
@@ -858,6 +872,7 @@ impl Ui {
         if !self.window.is_visible() {
             let style = self.card.style_context();
             style.remove_class("appear");
+            self.position.prepare(&self.window);
             self.window.show();
             style.add_class("appear");
         }
@@ -1011,7 +1026,7 @@ impl Ui {
 
     fn show_question(self: &Rc<Self>, question: Question) {
         let ui = Rc::downgrade(self);
-        self.asks.show(question, move || {
+        self.asks.show(question, &self.grip(), move || {
             if let Some(ui) = ui.upgrade() {
                 ui.close_question();
             }
@@ -1145,6 +1160,8 @@ impl Ui {
             Event::Apps(open) => self.apps_found(open),
             Event::Idle => {
                 self.worker.done();
+                self.position
+                    .restore(&self.window, self.settings.borrow().place);
                 self.began.set(None);
                 self.close_question();
                 *self.caller.borrow_mut() = None;
@@ -1209,6 +1226,7 @@ impl Ui {
             Update::Ink(ink) => {
                 self.overlay.ink(ink);
             }
+            Update::InTheWay { x, y } => self.position.step_aside(&self.window, (x, y)),
             Update::Agent { x, y, until } => self.overlay.agent(x, y, until),
             Update::Error(text) => {
                 if words::stopped_by_user(&text) {

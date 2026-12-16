@@ -634,6 +634,24 @@ fn another_apps_name_stays_private_with_one_app_only() {
 }
 
 #[test]
+fn moving_over_the_panel_requests_space_without_sending_input() {
+    for mode in [Mode::Drive, Mode::Background] {
+        let mut t = Test::started(mode, screen());
+        t.state.borrow_mut().panels = vec![Rect {
+            x: 100.0,
+            y: 100.0,
+            w: 120.0,
+            h: 60.0,
+        }];
+        assert_eq!(t.line("move 150 120"), err("own_window"));
+        assert!(t.seen.iter().any(|u| matches!(u, Update::InTheWay { .. })));
+        assert!(t.log().is_empty());
+        t.state.borrow_mut().panels.clear();
+        assert!(t.line("move 150 120").is_ok());
+    }
+}
+
+#[test]
 fn drive_uses_real_input_and_keeps_off_shortcuts_and_its_own_panel() {
     let mut t = Test::started(Mode::Drive, screen());
     assert_eq!(t.line("click 150 120 left"), Ok("virtual-input".into()));
@@ -656,7 +674,13 @@ fn drive_uses_real_input_and_keeps_off_shortcuts_and_its_own_panel() {
         h: 50.0,
     }];
     assert_eq!(t.line("click 10 10 left"), err("own_window"));
+    let asides = |t: &Test| {
+        let aside = |u: &&Update| matches!(u, Update::InTheWay { x, y } if *x < 50.0 && *y < 50.0);
+        t.seen.iter().filter(aside).count()
+    };
+    assert_eq!(asides(&t), 1, "the panel is asked to step aside");
     assert_eq!(t.line("drag 150 120 10 10"), err("own_window"));
+    assert_eq!(asides(&t), 2);
     assert!(t.state.borrow().held.is_empty(), "an error lets go");
     assert_eq!(t.line("hold alt"), Ok("virtual-input".into()));
     t.emit("computer.label.updated", json!({"label": "Listening"}));

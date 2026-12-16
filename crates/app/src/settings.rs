@@ -7,9 +7,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::brain::{self, CodexModels};
 
+/// The middle of the panel's bottom edge, in parts of the display.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Place {
+    pub x: f64,
+    pub y: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Where the user dragged the panel.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub place: Option<Place>,
     /// What the brain is started with, e.g. `codex:` or `claude-code:sonnet`.
     pub model: String,
     pub mode: Mode,
@@ -28,6 +38,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
+            place: None,
             model: CLAUDE[0].0.into(),
             mode: Mode::Background,
             confirm_risky: true,

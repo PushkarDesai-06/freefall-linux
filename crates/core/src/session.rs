@@ -71,6 +71,11 @@ pub enum Update {
         y: f64,
         until: Instant,
     },
+    /// The agent wants something that the panel covers, in desktop points.
+    InTheWay {
+        x: f64,
+        y: f64,
+    },
     Error(String),
     Finished {
         ok: bool,
@@ -87,6 +92,8 @@ pub const MARKER: Duration = Duration::from_millis(260);
 const HEARTBEAT: Duration = Duration::from_millis(900);
 const TABLE_EVERY: Duration = Duration::from_millis(700);
 const CAPTURE_PATIENCE: Duration = Duration::from_secs(6);
+/// For the panel to leave before the next picture is taken.
+const STEP_ASIDE: Duration = Duration::from_millis(250);
 /// Shorter than the 30 s the brain waits for a command.
 const LOCAL_ASK: Duration = Duration::from_secs(25);
 
@@ -1472,8 +1479,12 @@ impl<T: Transport, D: Desktop> Session<T, D> {
 
     fn act_in_background(&mut self, c: &WireCommand, line: &Line) -> Result<Outcome, String> {
         match line {
-            Line::Move { .. } => {
+            Line::Move { x, y } => {
                 let mapping = self.mapping(c)?;
+                if mapping.windows.is_none() {
+                    let (x, y) = self.locate(&mapping, *x, *y)?;
+                    self.not_behind_the_panel(x, y)?;
+                }
                 self.show_agent(line, &mapping);
                 Ok(via("overlay"))
             }
@@ -1560,8 +1571,8 @@ impl<T: Transport, D: Desktop> Session<T, D> {
     }
 
     fn target_window(&mut self, mapping: &Mapping, x: f64, y: f64) -> Result<Window, String> {
-        if mapping.windows.is_none() && self.desktop.own_panels().iter().any(|p| p.contains(x, y)) {
-            return Err("own_window".into());
+        if mapping.windows.is_none() {
+            self.not_behind_the_panel(x, y)?;
         }
         let window = self.window_at(mapping, x, y);
         let on_top = match (&window, self.cfg.scope.app()) {
@@ -1793,10 +1804,19 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         }
     }
 
-    fn drive_target(&mut self, x: f64, y: f64) -> Result<Spot, String> {
-        if self.desktop.own_panels().iter().any(|p| p.contains(x, y)) {
-            return Err("own_window".into());
+    /// The model cannot see what is there. The panel steps aside, and the next
+    /// picture shows it.
+    fn not_behind_the_panel(&mut self, x: f64, y: f64) -> Result<(), String> {
+        if !self.desktop.own_panels().iter().any(|p| p.contains(x, y)) {
+            return Ok(());
         }
+        self.updates.push(Update::InTheWay { x, y });
+        self.quiet_until = self.quiet_until.max(Instant::now() + STEP_ASIDE);
+        Err("own_window".into())
+    }
+
+    fn drive_target(&mut self, x: f64, y: f64) -> Result<Spot, String> {
+        self.not_behind_the_panel(x, y)?;
         let spot = self.desktop.spot(x, y)?;
         if let Some((process, _)) = self.cfg.scope.app()
             && (spot.covered || spot.window.is_none_or(|(_, owner)| owner != process))

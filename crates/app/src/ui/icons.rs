@@ -21,6 +21,7 @@ pub enum Icon {
     Drive,
     DryRun,
     Folder,
+    Grip,
     Guide,
     Model,
     Pencil,
@@ -54,6 +55,9 @@ impl Icon {
             Icon::DryRun => {
                 "M 2.25 4.25 L 3.5 5.5 L 5.5 2.75 M 8 4.25 L 14 4.25 \
                  M 2.25 11.25 L 3.5 12.5 L 5.5 9.75 M 8 11.25 L 14 11.25"
+            }
+            Icon::Grip => {
+                "M 6 4 L 6 4 M 10 4 L 10 4 M 6 8 L 6 8 M 10 8 L 10 8 M 6 12 L 6 12 M 10 12 L 10 12"
             }
             Icon::Folder => {
                 "M 2 4.5 C 2 3.7 2.7 3 3.5 3 L 6 3 L 7.5 4.75 L 12.5 4.75 \

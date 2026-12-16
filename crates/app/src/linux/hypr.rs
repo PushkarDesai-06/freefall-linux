@@ -33,6 +33,9 @@ pub struct Monitor {
     pub y: f64,
     pub scale: f64,
     pub transform: u32,
+    /// What bars keep for themselves: left, top, right, bottom.
+    #[serde(default)]
+    pub reserved: [f64; 4],
     pub active_workspace: Workspace,
     pub special_workspace: Workspace,
     #[serde(default)]
@@ -54,6 +57,17 @@ impl Monitor {
             y: self.y,
             w: (w / self.scale).round(),
             h: (h / self.scale).round(),
+        }
+    }
+
+    /// What bars leave of it.
+    pub fn usable(&self) -> Rect {
+        let (r, [left, top, right, bottom]) = (self.rect(), self.reserved);
+        Rect {
+            x: r.x + left,
+            y: r.y + top,
+            w: r.w - left - right,
+            h: r.h - top - bottom,
         }
     }
 

@@ -57,7 +57,12 @@ impl Card {
     }
 
     /// Pressing any of the buttons runs `close` first.
-    pub fn show(&self, question: Question, close: impl Fn() + Clone + 'static) {
+    pub fn show(
+        &self,
+        question: Question,
+        grip: &gtk::EventBox,
+        close: impl Fn() + Clone + 'static,
+    ) {
         self.clear();
         self.mark.set(Look::Asking);
         let head = row(12);
@@ -77,6 +82,7 @@ impl Card {
         self.view.add(&head);
 
         let buttons = row(8);
+        buttons.add(grip);
         let offer = |choice: Choice, class: &str| {
             let button = button(choice.name, class);
             let (act, close) = (RefCell::new(Some(choice.act)), close.clone());

@@ -30,7 +30,7 @@ RECOVERABLE = {
     "off_target_window": "that point is outside the target app's windows",
     "off_target_element": "that element is outside the target app",
     "blocked_shortcut": "that shortcut belongs to the desktop; use open \"App Name\" or the app's own shortcuts",
-    "own_window": "that point is on Freefall's own panel",
+    "own_window": "that point was on Freefall's own panel, look again after it tries to move aside",
     "not_editable": "that element does not take text; click the field first",
 }
 MAX_RECOVERIES = 4

@@ -201,7 +201,7 @@ pub fn explain(error: &str) -> String {
             "outside the app you picked"
         }
         "blocked_shortcut" => "that shortcut belongs to the desktop",
-        "own_window" => "that is Freefall's own window",
+        "own_window" => "this panel was in the way",
         "not_editable" => "it does not take that text",
         "interrupted" => "stopped",
         "not_confirmed" => "you said no",

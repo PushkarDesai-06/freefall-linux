@@ -121,6 +121,9 @@ Start `freefall`, or press your key, and type into the panel. The three buttons 
 it may see, and the model. While it works, only a small bar is left, with the current step. The arrow on it shows all
 steps so far.
 
+Drag the six dots on the panel, bar or question to uncover a menu. Freefall remembers where you leave it.
+If the agent targets a spot under the panel, Freefall blocks the action and moves the panel aside until the task ends.
+
 | Key | In the panel |
 | --- | --- |
 | Enter | Start |
