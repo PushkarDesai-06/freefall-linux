@@ -70,9 +70,16 @@ fields, and your conversation with Freefall go to the company of the model you c
 Claude. Freefall asks before the first time for each. Nothing is sent while it is idle, and passwords in
 password fields are left out of the text. They can still show in a picture if the app shows them.
 
-Before a click on something like "Delete", "Send" or "Pay" it asks you first. "Allow whole task" answers yes to
-everything else it would ask until that task is over. To never be asked, quit Freefall and set `confirm_risky` to `false` in
-`~/.config/freefall/app.json`.
+## It asks before the final step
+
+Freefall always asks before the step that sends a message or mail, posts, submits a form, books, pays or deletes,
+also when you asked for exactly that. The question says what will happen, and each such step has its own question.
+Three things watch for it: the model has to announce the step, buttons with names like "Send", "Submit" or "Delete" ask
+whatever the model says, and so does Enter when your request is about a message or a form.
+
+It may also ask about a step it cannot judge, such as a button without a name. "Ask only at the end" says yes to
+those until the task is over. Final steps still ask. Only `"confirm_risky": false` in `~/.config/freefall/app.json`
+turns all of this off.
 
 ## Good to know
 

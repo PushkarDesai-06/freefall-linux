@@ -980,6 +980,7 @@ fn background_does_not_press_under_a_dialog() {
 }
 
 fn brain_asks(t: &mut Test, n: u32, summary: &str) -> Option<bool> {
+    t.pump();
     t.seen.clear();
     let ask = json!({"confirm_id": format!("k{n}"), "cmd_id": format!("c{n}"), "summary": summary, "countdown_s": 60});
     t.emit("confirm.request", ask);
@@ -994,6 +995,7 @@ fn brain_asks(t: &mut Test, n: u32, summary: &str) -> Option<bool> {
 fn the_user_is_not_asked_about_a_button_that_does_no_harm() {
     for mode in [Mode::Background, Mode::Drive] {
         let mut t = Test::started(mode, screen());
+        t.state.borrow_mut().elements[0].name = "Attach".into();
         assert_eq!(brain_asks(&mut t, 1, "click 150 120 left"), Some(true));
         assert!(t.line("click 150 120 left").is_ok());
         assert_eq!(brain_asks(&mut t, 2, "click 150 120 left"), Some(true));
@@ -1024,27 +1026,59 @@ fn enter_on_a_button_is_asked_about_once_and_by_name() {
 }
 
 #[test]
-fn allowing_the_whole_task_ends_with_the_task() {
+fn asking_only_at_the_end_still_asks_at_the_end() {
+    for mode in [Mode::Background, Mode::Drive] {
+        let mut t = Test::started(mode, screen());
+        assert_eq!(brain_asks(&mut t, 1, "click 600 120 left"), None);
+        assert!(matches!(t.seen.last(), Some(Update::Ask { last_step, .. }) if !last_step));
+        t.session.allow_all("an old question").unwrap();
+        assert_eq!(brain_asks(&mut t, 2, "click 600 120 left"), None);
+        t.session.allow_all("k2").unwrap();
+        assert_eq!(brain_asks(&mut t, 3, "click 600 120 left"), Some(true));
+        for step in [
+            "click 250 120 left",
+            "press return",
+            "press ctrl+return",
+            "press shift+delete",
+            r#"type "a\nb""#,
+        ] {
+            assert_eq!(brain_asks(&mut t, 4, step), None, "{step}");
+            assert!(matches!(t.seen.last(), Some(Update::Ask { last_step, .. }) if *last_step));
+        }
+        t.session.allow_all("k4").unwrap();
+        assert_eq!(brain_asks(&mut t, 5, "press return"), None, "each one");
+
+        t.seen.clear();
+        t.commands = 9;
+        t.send_line("click 250 120 left", None);
+        assert_eq!(t.result(), None, "the brain did not ask, but it is Send");
+        assert!(matches!(t.seen.last(), Some(Update::Ask { last_step, .. }) if *last_step));
+    }
+}
+
+#[test]
+fn an_announced_step_asks_even_when_the_button_looks_harmless() {
     let mut t = Test::started(Mode::Background, screen());
-    t.send_line("click 250 120 left", None);
-    assert_eq!(t.result(), None);
-    t.session.allow_all("an old question").unwrap();
-    assert_eq!(t.result(), None);
-    t.session.allow_all("local-c1").unwrap();
-    assert_eq!(t.result(), Some(Ok("ax-press".into())));
-    assert!(t.line("click 250 120 left").is_ok());
-    assert_eq!(brain_asks(&mut t, 3, "click 250 120 left"), Some(true));
-    t.emit(
-        "task.updated",
-        json!({"task_id": 1, "state": "done", "title": "do it"}),
+    t.state.borrow_mut().elements[0].name = "Add guest".into();
+    let ask = json!({"confirm_id": "k", "cmd_id": "c1", "summary": "click 150 120 left",
+        "purpose": "add Ada to the guest list.", "countdown_s": 60});
+    t.emit("confirm.request", ask);
+    t.pump();
+    let words = "add Ada to the guest list: press “Add guest”";
+    assert!(
+        matches!(t.seen.last(), Some(Update::Ask { question, last_step: true, .. }) if question == words)
     );
-    t.emit("computer.label.updated", json!({"label": "Listening"}));
-    t.pump();
-    t.session.ask("again").unwrap();
-    t.pump();
-    t.commands = 9;
-    t.send_line("click 250 120 left", None);
-    assert_eq!(t.result(), None, "a new task asks again");
+    t.session.answer("k", true).unwrap();
+    assert!(t.line("click 150 120 left").is_ok());
+}
+
+#[test]
+fn enter_in_a_search_field_does_not_ask() {
+    let mut t = Test::started(Mode::Drive, screen());
+    t.state.borrow_mut().focused = Some(Handle("body".into()));
+    assert_eq!(brain_asks(&mut t, 1, "press return"), None);
+    t.state.borrow_mut().elements[2].name = "Search the web".into();
+    assert_eq!(brain_asks(&mut t, 2, "press return"), Some(true));
 }
 
 #[test]

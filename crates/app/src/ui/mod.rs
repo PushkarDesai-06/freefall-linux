@@ -823,7 +823,8 @@ impl Ui {
                 id,
                 question,
                 seconds,
-            } => self.ask_user(id, &question, seconds),
+                last_step,
+            } => self.ask_user(id, &question, seconds, last_step),
             Update::AskOver { id } => {
                 if self.question.borrow().as_deref() == Some(&id) {
                     self.question.take();
@@ -859,7 +860,7 @@ impl Ui {
         }
     }
 
-    fn ask_user(self: &Rc<Self>, id: String, question: &str, seconds: f64) {
+    fn ask_user(self: &Rc<Self>, id: String, question: &str, seconds: f64, last_step: bool) {
         self.tell_caller(format!("Waiting for you to allow: {question}"));
         self.set_look(Look::Asking);
         *self.question.borrow_mut() = Some(id.clone());
@@ -867,11 +868,18 @@ impl Ui {
             let id = id.clone();
             Box::new(move |ui: &Rc<Ui>| ui.worker.send(Request::Answer { id, reply }))
         };
-        let choices: Vec<Choice> = vec![
+        let mut choices: Vec<Choice> = vec![
             ("No", false, answer(Permission::No)),
-            ("Allow whole task", false, answer(Permission::WholeTask)),
             ("Allow", true, answer(Permission::Once)),
         ];
+        if !last_step {
+            let rest: Choice = (
+                "Ask only at the end",
+                false,
+                answer(Permission::UntilLastStep),
+            );
+            choices.insert(1, rest);
+        }
         self.show_notice(&format!("Freefall wants to {question}."), choices);
         let end = Instant::now() + Duration::from_secs_f64(seconds.clamp(0.0, 600.0));
         let ui = Rc::downgrade(self);

@@ -7,6 +7,7 @@ One command per line; a line is executed as soon as its newline arrives.
     press KEY[+KEY]     hold KEY | release KEY                  wait MS
     hold mouse [left|right|middle] | release mouse
     inspect X Y W H     say "short spoken reply"                done "summary"
+    final "what the next line does"                 (the user is asked first)
     task add "..." | task activate ID | task done ID | note "..."
     open "Safari" | open "Downloads"  (open or bring forward an app, or open a
                                        folder; the client resolves the name)
@@ -35,7 +36,7 @@ from .keys import MODIFIERS, normalize_key, parse_combo
 INK_VERBS = {"circle", "arrow", "highlight", "clear"}
 VERBS = {
     "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
-    "wait", "inspect", "say", "done", "task", "note", "point", "focus", "open", "ink",
+    "wait", "inspect", "say", "done", "task", "note", "point", "focus", "open", "ink", "final",
 } | INK_VERBS
 VERB_ALIASES = {
     "doubleclick": "double", "double_click": "double", "dblclick": "double",
@@ -60,7 +61,8 @@ COORD_VERBS = POINTER | {"point_at", "circle", "arrow", "highlight"}
 # refused in code (brain and client), so a verb added later is refused until
 # it is listed here.
 GUIDE_VERBS = {"say", "done", "note", "task", "wait", "inspect"} | SHOW_VERBS
-STRING_VERBS = {"type", "say", "done", "note", "open"}
+STRING_VERBS = {"type", "say", "done", "note", "open", "final"}
+MAX_FINAL_CHARS = 300
 MAX_WAIT_MS = 10_000
 MAX_TYPE_CHARS = 2_000
 MAX_OPEN_CHARS = 200
@@ -118,6 +120,14 @@ class Command:
     # The line as the model wrote it, when `raw` was rewritten (coordinates
     # converted from the model's grid). Shown back to that model.
     source: str | None = None
+    # What the model announced with `final`: this step cannot be taken back.
+    final: str | None = None
+
+    def can_be_final(self) -> bool:
+        """Getting the pointer or the text ready is not the step itself."""
+        if self.verb in {"type", "el_type"}:
+            return "\n" in self.args["text"]
+        return self.verb in {"click", "double", "drag", "press", "el_press"}
 
     def summary(self) -> str:
         return self.raw

@@ -64,7 +64,7 @@ pub struct Task {
 pub enum Permission {
     No,
     Once,
-    WholeTask,
+    UntilLastStep,
 }
 
 pub enum Request {
@@ -281,7 +281,7 @@ impl Worker {
                         return false;
                     };
                     let taken = match reply {
-                        Permission::WholeTask => session.allow_all(&id),
+                        Permission::UntilLastStep => session.allow_all(&id),
                         reply => session.answer(&id, reply == Permission::Once),
                     };
                     if let Err(e) = taken {

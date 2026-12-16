@@ -54,6 +54,8 @@ pub enum Update {
         id: String,
         question: String,
         seconds: f64,
+        /// It sends, submits or deletes. Only a yes to this very step counts.
+        last_step: bool,
     },
     AskOver {
         id: String,
@@ -90,9 +92,10 @@ enum Pending {
     },
     Ask {
         id: String,
-        command: WireCommand,
+        command: Box<WireCommand>,
         about: Seen,
         until: Instant,
+        last_step: bool,
     },
 }
 
@@ -139,8 +142,17 @@ impl Seen {
 /// A question of the brain's that the user has not answered yet.
 struct OpenAsk {
     id: String,
+    last_step: bool,
     command: Option<String>,
     about: Approval,
+}
+
+/// A question of the brain's, with what the app knows about the step.
+struct Asked {
+    question: String,
+    about: Approval,
+    harmless: bool,
+    last_step: bool,
 }
 
 enum Outcome {
@@ -189,7 +201,7 @@ pub struct Session<T: Transport, D: Desktop> {
     pending: Option<Pending>,
     open_asks: Vec<OpenAsk>,
     approved: HashMap<String, Approval>,
-    /// The user said yes to everything else in this task too.
+    /// The user wants to be asked about final steps only in this task.
     all_allowed: bool,
     /// What the last step had to let go of because it failed.
     released: Vec<String>,
@@ -397,23 +409,19 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         active.cloned().or_else(fallback)
     }
 
-    /// Yes to this question and to every other one until the task is over.
+    /// Yes to this question and to every later one of this task, except about
+    /// final steps: the user always has the last word on those.
     pub fn allow_all(&mut self, ask: &str) -> Result<(), String> {
         let pending = match &self.pending {
-            Some(Pending::Ask { id, .. }) => Some(id.clone()),
+            Some(Pending::Ask { id, last_step, .. }) => Some((id, *last_step)),
             _ => None,
         };
-        let brains = self.open_asks.iter().map(|open| open.id.clone());
-        let open: Vec<String> = brains.chain(pending).collect();
-        if !open.iter().any(|id| id == ask) {
-            return Ok(());
+        let brains = self.open_asks.iter().map(|open| (&open.id, open.last_step));
+        let asked = brains.chain(pending).find(|(id, _)| *id == ask);
+        if let Some((_, last_step)) = asked {
+            self.all_allowed |= !last_step;
         }
-        self.all_allowed = true;
-        open.iter().try_for_each(|id| self.answer(id, true))
-    }
-
-    fn asks(&self) -> bool {
-        self.cfg.confirmations && !self.all_allowed
+        self.answer(ask, true)
     }
 
     pub fn answer(&mut self, ask: &str, approved: bool) -> Result<(), String> {
@@ -425,7 +433,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             self.desktop.user_turn(!self.open_asks.is_empty());
             if approved {
                 self.approved.insert(command.cmd_id.clone(), Some(about));
-                self.queue.push_front(command);
+                self.queue.push_front(*command);
                 return self.run_queue();
             }
             return self.finish_command(&command, Err("not_confirmed: the user said no".into()));
@@ -433,7 +441,9 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         let Some(i) = self.open_asks.iter().position(|open| open.id == ask) else {
             return Ok(());
         };
-        let OpenAsk { id, command, about } = self.open_asks.remove(i);
+        let OpenAsk {
+            id, command, about, ..
+        } = self.open_asks.remove(i);
         if approved && let Some(command) = command {
             self.approved.insert(command, about);
         }
@@ -597,8 +607,16 @@ impl<T: Transport, D: Desktop> Session<T, D> {
                         },
                     );
                 }
-                let (question, about, harmless) = self.question(&r.summary, r.element.as_ref());
-                if harmless || self.all_allowed {
+                let Asked {
+                    mut question,
+                    about,
+                    harmless,
+                    mut last_step,
+                } = self.question(&r.summary, r.element.as_ref());
+                if let Some(purpose) = &r.purpose {
+                    question = format!("{}: {question}", words::inside_a_sentence(purpose));
+                    last_step = true;
+                } else if harmless || (self.all_allowed && !last_step) {
                     if let (Some(step), Some(_)) = (r.cmd_id, &about) {
                         self.approved.insert(step, about);
                     }
@@ -615,8 +633,10 @@ impl<T: Transport, D: Desktop> Session<T, D> {
                     id: r.confirm_id.clone(),
                     question,
                     seconds: r.countdown_s,
+                    last_step,
                 });
                 self.open_asks.push(OpenAsk {
+                    last_step,
                     id: r.confirm_id,
                     command: r.cmd_id,
                     about,
@@ -651,46 +671,66 @@ impl<T: Transport, D: Desktop> Session<T, D> {
 
     /// What the user is asked, with the name of what a click would hit. The
     /// brain goes by the words of the task, so also: can this do no harm?
-    fn question(
-        &mut self,
-        summary: &str,
-        element: Option<&ElementRef>,
-    ) -> (String, Approval, bool) {
+    fn question(&mut self, summary: &str, element: Option<&ElementRef>) -> Asked {
         let (line, note) = words::split_note(summary);
         let parsed = lines::parse(line);
         if parsed.as_ref().is_ok_and(|l| l.element().is_some()) {
             let presses = matches!(parsed, Ok(Line::PressElement { .. }));
             let target = element.and_then(|e| self.numbered(e));
             let harmless = presses && target.as_ref().is_some_and(|(_, e)| risk::is_harmless(e));
+            let last_step = !presses || target.as_ref().is_some_and(|(_, e)| risk::may_be_final(e));
             let about = target.map(|(window, e)| Seen::of(&window, &e));
             let question = match &about {
                 Some(about) if presses => about.question(),
                 _ => words::describe_fully(line, words::quoted(note)),
             };
-            return (question, about, harmless);
+            return Asked {
+                question,
+                about,
+                harmless,
+                last_step,
+            };
         }
         let place = match parsed {
             Ok(Line::Click { x, y, .. }) => Some((x, y)),
             _ => None,
         };
-        let target = match &parsed {
-            Ok(Line::Press { keys }) if matches!(keys.as_slice(), [k] if k == "return" || k == "space") => {
-                self.focused_button()
-            }
+        let one_key = match &parsed {
+            Ok(Line::Press { keys }) if keys.len() == 1 => keys[0].as_str(),
+            _ => "",
+        };
+        let target = match one_key {
+            "return" | "space" => self.has_focus(),
             _ => place.and_then(|(x, y)| self.under(x, y)),
         };
-        let harmless = target.as_ref().is_some_and(|(_, e)| risk::is_harmless(e));
+        let looks_up = |e: &Element| one_key == "return" && risk::is_search(e);
+        let harmless = target.as_ref().is_some_and(|(_, e)| match one_key {
+            "" => risk::is_harmless(e),
+            _ => looks_up(e) || e.role != "field" && risk::is_harmless(e),
+        });
+        // Text goes into a field. It is not what Enter presses.
+        let target = target.filter(|(_, e)| one_key.is_empty() || e.role != "field");
+        let moves = matches!(
+            parsed,
+            Ok(Line::Click { .. } | Line::Drag { .. } | Line::HoldMouse { .. })
+        );
+        let last_step = !moves || target.as_ref().is_some_and(|(_, e)| risk::may_be_final(e));
         let hit = target.map(|(window, e)| Seen::of(&window, &e));
         let question = match &hit {
             Some(hit) => hit.question(),
             None if place.is_some() => "click something without a name".into(),
             None => words::describe_fully(line, None),
         };
-        (question, hit, harmless)
+        Asked {
+            question,
+            about: hit,
+            harmless,
+            last_step,
+        }
     }
 
-    /// What Enter or Space would press. In a field they do something else.
-    fn focused_button(&mut self) -> Option<(Window, Element)> {
+    /// What Enter or Space would go to.
+    fn has_focus(&mut self) -> Option<(Window, Element)> {
         let window = if self.cfg.mode == Mode::Drive {
             let active = self.desktop.active();
             self.window(active)
@@ -699,7 +739,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         };
         let window = window.filter(|w| self.cfg.scope.allows(w))?;
         let element = self.desktop.focused(&window).ok()??;
-        (element.role != "field").then_some((window, element))
+        Some((window, element))
     }
 
     /// An element as the table has it that the model was shown.
@@ -1358,34 +1398,42 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         window: &Window,
         element: &Element,
     ) -> Result<Option<Outcome>, String> {
-        if !self.asks() {
+        if !self.cfg.confirmations {
             return Ok(None);
         }
         let about = Seen::of(window, element);
+        let last_step = risk::is_risky(element);
         match self.approved.get(&c.cmd_id) {
             Some(Some(seen)) if *seen == about => return Ok(None),
             // The yes was for something else, whatever this one is called.
-            Some(_) => {}
-            None if risk::is_risky(element) => {}
-            None => return Ok(None),
+            Some(_) if !self.all_allowed => {}
+            _ if last_step => {}
+            _ => return Ok(None),
         }
-        self.ask_about(c, about).map(Some)
+        self.ask_about(c, about, last_step).map(Some)
     }
 
-    fn ask_about(&mut self, c: &WireCommand, about: Seen) -> Result<Outcome, String> {
+    fn ask_about(
+        &mut self,
+        c: &WireCommand,
+        about: Seen,
+        last_step: bool,
+    ) -> Result<Outcome, String> {
         self.free_the_hands(Some(&c.cmd_id))?;
         let id = format!("local-{}", c.cmd_id);
         self.updates.push(Update::Ask {
             id: id.clone(),
             question: about.question(),
             seconds: LOCAL_ASK.as_secs_f64(),
+            last_step,
         });
         self.desktop.user_turn(true);
         Ok(Outcome::Later(Pending::Ask {
             id,
-            command: c.clone(),
+            command: Box::new(c.clone()),
             about,
             until: Instant::now() + LOCAL_ASK,
+            last_step,
         }))
     }
 
@@ -1648,10 +1696,10 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         self.abort.check()?;
         let about = Seen::unreadable(window);
         let agreed = self.approved.get(&c.cmd_id) == Some(&Some(about.clone()));
-        if agreed || !self.asks() {
+        if agreed || !self.cfg.confirmations || self.all_allowed {
             return Ok(None);
         }
-        self.ask_about(c, about).map(Some)
+        self.ask_about(c, about, false).map(Some)
     }
 
     /// Enter and Space press the button that has the focus.
@@ -1662,7 +1710,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         keys: &[String],
     ) -> Result<Option<Outcome>, String> {
         let presses = |k: &String| matches!(k.as_str(), "return" | "space");
-        if !keys.iter().any(presses) || !self.asks() {
+        if !keys.iter().any(presses) || !self.cfg.confirmations {
             return Ok(None);
         }
         let element = match self.desktop.focused(window) {

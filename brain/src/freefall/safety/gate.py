@@ -67,6 +67,18 @@ TEXT_VERBS = {"type", "el_type"}
 CREDENTIALS = re.compile(r"\b(password|passcode|credentials?)\b", re.I)
 # Outside a field, a letter or two can be a shortcut: "#" deletes a mail in Gmail.
 SHORTCUT_CHARS = 2
+NOT_CONFIRMED = "(not confirmed)"
+# Requests where Enter may well be what sends or submits it all. Chat apps
+# have no button to read, so this must not depend on one.
+SENDS = re.compile(
+    r"\b(send|sends|message|messages|msg|text|dm|tell|say|ask|answer|reply|respond|ping|write|wish|notify|inform|remind|"
+    r"let .{1,40} know|e-?mail|mail|chat|comment|post|tweet|publish|share|invite|submit|form|fill|apply|register|"
+    r"sign ?up|rsvp|book|reserve|order|buy|pay|whatsapp|discord|slack|telegram|signal|teams|messenger|instagram)\b",
+    re.I,
+)
+# These lead into an address bar, a search or a quick switcher.
+LOOKUP_COMBOS = [{"ctrl", key} for key in "ltkf"]
+WEB_ADDRESS = re.compile(r"(https?://)?[\w-]+(\.[\w-]+)+(:\d+)?(/\S*)?")
 
 
 @dataclass
@@ -112,6 +124,8 @@ class SafetyGate:
         self.held: set[str] = set()
         # Holds that were planned but not decided on yet.
         self.planned: set[str] = set()
+        # What was typed since a shortcut led into an address bar or a search.
+        self.looking_up: str | None = None
 
     def down(self, cmd: Command) -> set[str]:
         """Every key that is down while `cmd` presses its own."""
@@ -122,6 +136,9 @@ class SafetyGate:
             text = cmd.args["text"]
             if DENY_TEXT.search(normalize_for_deny(text)):
                 return Verdict("deny", "dangerous shell text")
+        if cmd.final:
+            return Verdict("confirm", "final step")
+        if cmd.verb in TEXT_VERBS:
             if "\n" in text or "\r" in text:
                 # Typing this presses Return mid-text in whatever app has focus.
                 return Verdict("confirm", "multiline text presses Return")
@@ -129,6 +146,30 @@ class SafetyGate:
             keys = self.down(cmd)
             if any(c <= keys for c in CONFIRM_COMBOS):
                 return Verdict("confirm", f"deletes: {'+'.join(cmd.args['keys'])}")
+        return None
+
+    def follow_focus(self, cmd: Command) -> str | None:
+        """Keeps track of `looking_up`; returns it as it was for this step."""
+        before = self.looking_up
+        if cmd.verb == "type" and before is not None:
+            self.looking_up += cmd.args["text"]
+        elif cmd.verb == "press" and self.down(cmd) in LOOKUP_COMBOS:
+            self.looking_up = ""
+        elif cmd.verb == "press" and not self.down(cmd) & {"return", "tab", "escape"}:
+            pass
+        elif cmd.verb not in {"move", "wait", "say", "note"}:
+            self.looking_up = None
+        return before
+
+    def enter_check(self, cmd: Command, context: str, looking_up: str | None) -> Verdict | None:
+        keys = self.down(cmd) if cmd.verb == "press" else set()
+        if "return" not in keys or "shift" in keys:
+            return None
+        if looking_up is not None and WEB_ADDRESS.fullmatch(looking_up.strip()):
+            return Verdict("allow", "opens an address")
+        task = context.rsplit("\nRecent: ", 1)[0]
+        if looking_up is None and SENDS.search(task):
+            return Verdict("confirm", "Enter may send it")
         return None
 
     def needs_risk_check(self, cmd: Command) -> bool:
@@ -190,9 +231,11 @@ class SafetyGate:
         Up to the first await they run in the order of the commands."""
         if cmd.verb == "hold":
             self.planned.add(cmd.args["key"])
+        looking_up = self.follow_focus(cmd)
         v = self.rule_check(cmd)
         if v is not None and v.action == "deny":
             return v
+        v = v or self.enter_check(cmd, context, looking_up)
         if v is None and self.needs_risk_check(cmd):
             score, ms, backend = await self.risk(cmd, frame, context)
             if score is not None and score >= self.threshold:
@@ -226,7 +269,7 @@ class SafetyGate:
             if ok:
                 v.action, v.reason = "allow", v.reason + " (confirmed by user)"
             else:
-                v.action, v.reason = "deny", v.reason + " (not confirmed)"
+                v.action, v.reason = "deny", f"{v.reason} {NOT_CONFIRMED}"
         if cmd.verb == "hold":
             self.planned.discard(cmd.args["key"])
         if v.action != "deny":

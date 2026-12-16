@@ -347,3 +347,22 @@ def test_a_server_without_a_token_must_be_asked_for():
     r = subprocess.run([sys.executable, "-m", "freefall.cli", "serve"], capture_output=True, text=True, timeout=20,
                        env={"PATH": "/usr/bin"})
     assert r.returncode == 2 and "FREEFALL_BRAIN_TOKEN" in r.stderr
+
+
+def test_an_announced_step_is_put_to_the_user_in_its_words(monkeypatch):
+    p = planner(monkeypatch, 'final "say “hi” to Bob"\ntype "hi"\npress return\n', 'done "x"')
+
+    async def run():
+        async with client("background", config=Config(provider="ollama:x", decider="fake")) as (ws, s):
+            await send(ws, "input.text.append", text="look around")
+            c = await next_command(ws)
+            assert c["line"] == 'type "hi"'
+            await ack(ws, c)
+            q = await until(ws, "confirm.request")
+            assert q["purpose"] == "say “hi” to Bob" and q["summary"] == "press return"
+            await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=False)
+            assert "did not allow it to say “hi” to Bob" in (await until(ws, "error"))["message"]
+            await until(ws, "task.updated", state="stopped")
+            assert len(p.calls) == 1, "a no ends the task"
+
+    asyncio.run(run())

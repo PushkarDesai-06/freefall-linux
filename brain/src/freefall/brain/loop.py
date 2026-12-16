@@ -15,12 +15,13 @@ from typing import Callable, Protocol
 
 from ..clock import ActionTiming, SessionClock
 from ..commands import (
+    MAX_FINAL_CHARS,
     GUIDE_VERBS, MAX_LABEL_CHARS, MUTATING, Command, LineParser, Rejected, coordinate_space, element_name, quote,
 )
 from ..decide import base as dq
 from ..decide.base import Decider
 from ..providers.base import Message, Provider
-from ..safety.gate import SafetyGate, Verdict
+from ..safety.gate import NOT_CONFIRMED, SafetyGate, Verdict
 from ..safety.killswitch import KillSwitch
 from ..sink import CommandSink
 from ..tasks import TaskStore
@@ -144,6 +145,7 @@ class Brain:
         self.extra_images: list[Frame] = []
         self.interrupted = asyncio.Event()
         self._done_summary: str | None = None
+        self._final: str | None = None  # announced, and its step is still to come
         self.task_id: int | None = None
         self._last_dispatch_t: float | None = None
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
@@ -275,6 +277,7 @@ class Brain:
         if verdict.action == "deny":
             timing.dispatched_t = self.clock.now()
             self.confirmed.append(f"{cmd.as_written} (denied: {verdict.reason})")
+            timing.extra["declined"] = verdict.reason.endswith(NOT_CONFIRMED)
             self.print(f"  DENIED {cmd.raw}: {verdict.reason}")
             self._finish_timing(timing)
             return
@@ -443,6 +446,11 @@ class Brain:
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
                     self._log("rejected", raw=p.raw, reason=p.reason)
                     continue
+                if p.verb == "final":
+                    self._final = " ".join(p.args["text"].split())[:MAX_FINAL_CHARS] or "take the last step"
+                    continue
+                if self._final and p.can_be_final():
+                    p.final, self._final = self._final, None
                 n_cmds += 1
                 t = ActionTiming(
                     turn=turn,

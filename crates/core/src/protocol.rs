@@ -304,6 +304,9 @@ pub struct ConfirmRequest {
     pub cmd_id: Option<String>,
     pub summary: String,
     pub countdown_s: f64,
+    /// What a final step does, in the model's words.
+    #[serde(default)]
+    pub purpose: Option<String>,
     /// The numbered element it is about.
     #[serde(default)]
     pub element: Option<ElementRef>,

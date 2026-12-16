@@ -95,6 +95,8 @@ class WireGate(SafetyGate):
         about = {}
         if cmd.verb in ELEMENT_REF_VERBS and cmd.args.get("table") is not None:
             about["element"] = dict(table=cmd.args["table"], n=cmd.args["el"])
+        if cmd.final:
+            about["purpose"] = cmd.final
         await s.label("Waiting for you")
         approved = await s.request(
             key,
@@ -212,7 +214,11 @@ class SessionBrain(Brain):
         self.interrupt("command rejected")
         code = (error or "").split(":")[0].strip()
         if denied or code not in RECOVERABLE:
-            self.killswitch.trigger("the safety check blocked a step" if denied else f"a step failed: {error}")
+            if timing.extra.get("declined") or code == "not_confirmed":
+                why = f"you did not allow it to {cmd.final}" if cmd.final else "you did not allow the next step"
+            else:
+                why = "the safety check blocked a step" if denied else f"a step failed: {error}"
+            self.killswitch.trigger(why)
             return
         self.recoveries += 1
         if self.recoveries > MAX_RECOVERIES:

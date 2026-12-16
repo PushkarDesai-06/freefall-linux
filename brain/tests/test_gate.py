@@ -147,3 +147,41 @@ def test_del_is_the_delete_key():
         assert plain.risk == short.risk
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("task", [
+    "tell Bob I'm late", "message Ann on Discord", "say hi in the team chat", "fill in the contact form",
+    "let my mum know I landed", "comment nice on the video", "rsvp to the party",
+])
+def test_enter_asks_when_it_may_send(task):
+    gate = SafetyGate(None)
+    assert check(gate, 'type "hello"', f"Task: {task}").action == "allow"
+    for line in ("press return", "press ctrl+return"):
+        assert check(gate, line, f"Task: {task}").action == "confirm", line
+    assert check(gate, "press return", "Task: rename the file to notes").action == "allow"
+
+
+def run_lines(task, *lines):
+    gate = SafetyGate(None)
+    return [check(gate, line, f"Task: {task}").action for line in lines][-1]
+
+
+def test_enter_in_an_address_bar_or_a_search_does_not_ask():
+    tell, send = "tell Bob I'm late", "send Bob the report"
+    for task in (tell, send):
+        assert run_lines(task, "press ctrl+l", 'type "web.whatsapp.com"', "press return") == "allow"
+    assert run_lines(tell, "press ctrl+k", 'type "Bob"', "press return") == "allow"
+    for leaves in ("click 10 10", "press tab", "press escape", "press return"):
+        assert run_lines(tell, "press ctrl+k", 'type "Bob"', leaves, 'type "late"', "press return") == "confirm", leaves
+    assert run_lines("delete the folder", "press ctrl+l", 'type "rm -r old"', "press return") == "confirm"
+
+
+def test_an_announced_step_asks_whatever_it_looks_like():
+    gate = SafetyGate(FakeDecider({"risk": 0}))
+    step = parse_line("click 10 10")
+    assert asyncio.run(gate.check(step)).action == "allow"
+    step.final = "add Ada to the list"
+    assert asyncio.run(gate.check(step)).action == "confirm"
+    deny = parse_line(r'type "sudo rm -rf /\n"')
+    deny.final = "clean up"
+    assert asyncio.run(gate.check(deny)).action == "deny"

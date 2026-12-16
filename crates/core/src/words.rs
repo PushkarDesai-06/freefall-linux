@@ -45,6 +45,18 @@ pub fn quoted(note: &str) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+/// "Send it to Bob." after "Freefall wants to": "send it to Bob".
+pub fn inside_a_sentence(text: &str) -> String {
+    let text = text.trim().trim_end_matches('.');
+    let mut letters = text.chars();
+    match (letters.next(), letters.next()) {
+        (Some(first), Some(second)) if second.is_lowercase() => {
+            first.to_lowercase().chain(text.chars().skip(1)).collect()
+        }
+        _ => text.into(),
+    }
+}
+
 /// For a question: text to be typed in full, and where Enter is pressed. What
 /// the user says yes to must not be cut off.
 pub fn describe_fully(line: &str, target: Option<&str>) -> String {
@@ -149,6 +161,12 @@ pub fn explain(error: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_purpose_goes_on_from_wants_to() {
+        assert_eq!(inside_a_sentence("Send it to Bob."), "send it to Bob");
+        assert_eq!(inside_a_sentence("RSVP yes"), "RSVP yes");
+    }
 
     #[test]
     fn separates_the_line_from_what_it_is_aimed_at() {

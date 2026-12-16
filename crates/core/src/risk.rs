@@ -6,7 +6,7 @@
 
 use crate::desktop::Element;
 
-const RISKY: [&str; 25] = [
+const RISKY: [&str; 30] = [
     "send",
     "delete",
     "remove",
@@ -27,6 +27,11 @@ const RISKY: [&str; 25] = [
     "submit",
     "post",
     "publish",
+    "comment",
+    "tweet",
+    "register",
+    "reserve",
+    "confirm",
     "authorize",
     "approve",
     "shutdown",
@@ -34,14 +39,25 @@ const RISKY: [&str; 25] = [
     "overwrite",
 ];
 
-const RISKY_PAIRS: [&str; 2] = ["shut down", "power off"];
+const RISKY_PAIRS: [&str; 8] = [
+    "shut down",
+    "power off",
+    "sign up",
+    "create account",
+    "book now",
+    "apply now",
+    "save changes",
+    "place bid",
+];
 
 /// What these do depends on what was asked before: "OK" may well delete.
 const VAGUE: [&str; 30] = [
     "ok",
     "okay",
     "yes",
-    "confirm",
+    "reply",
+    "forward",
+    "save",
     "continue",
     "proceed",
     "accept",
@@ -59,11 +75,9 @@ const VAGUE: [&str; 30] = [
     "format",
     "permanently",
     "wire",
-    "tweet",
     "share",
     "sign",
     "book",
-    "reserve",
     "install",
     "invite",
     "password",
@@ -90,6 +104,18 @@ pub fn is_harmless(element: &Element) -> bool {
         .iter()
         .any(|text| text.chars().any(char::is_alphanumeric));
     element.role == "field" || named && !is_risky(element) && !says_any(element, &VAGUE)
+}
+
+/// In a task about sending or deleting, may this be what does it?
+pub fn may_be_final(element: &Element) -> bool {
+    is_risky(element) || says_any(element, &VAGUE)
+}
+
+/// Enter in here looks something up.
+pub fn is_search(element: &Element) -> bool {
+    const LOOKS_UP: [&str; 6] = ["search", "find", "filter", "address", "url", "location"];
+    const WRITES: [&str; 5] = ["message", "reply", "comment", "chat", "email"];
+    element.role == "field" && says_any(element, &LOOKS_UP) && !says_any(element, &WRITES)
 }
 
 fn says_any(element: &Element, those: &[&str]) -> bool {
@@ -152,10 +178,19 @@ mod tests {
 
     #[test]
     fn harmless_only_when_the_name_says_so() {
-        for name in ["Compose", "Reply", "Cancel", "Inbox (3)", "7"] {
+        for name in ["Compose", "Attach", "Cancel", "Inbox (3)", "7"] {
             assert!(is_harmless(&button(name, "")), "{name}");
         }
-        for name in ["", "➤", "OK", "Yes, continue", "Send", "Empty folder"] {
+        for name in [
+            "",
+            "➤",
+            "OK",
+            "Reply",
+            "Save",
+            "Yes, continue",
+            "Send",
+            "Empty folder",
+        ] {
             assert!(!is_harmless(&button(name, "")), "{name}");
         }
         assert!(!is_harmless(&button("Next", "Pay now")));
@@ -171,6 +206,25 @@ mod tests {
     }
 
     #[test]
+    fn enter_in_a_search_looks_something_up() {
+        let field = |name: &str| Element {
+            role: "field",
+            name: name.into(),
+            ..Default::default()
+        };
+        assert!(is_search(&field("Search with Google or enter address")));
+        for name in [
+            "Message #general",
+            "Search or write a message",
+            "Email address",
+            "",
+        ] {
+            assert!(!is_search(&field(name)), "{name}");
+        }
+        assert!(!is_search(&button("Search", "")));
+    }
+
+    #[test]
     fn names_that_cannot_be_taken_back() {
         for name in [
             "Send",
@@ -179,6 +233,9 @@ mod tests {
             "Pay $12.00",
             "Buy now",
             "Place order",
+            "Comment",
+            "Sign up",
+            "Confirm",
             "Move to trash",
         ] {
             assert!(is_risky(name), "{name}");
