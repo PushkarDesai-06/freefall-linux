@@ -37,7 +37,7 @@ use question::{Card, Choice, Question};
 use thread::{End, Thread, clock};
 
 const WIDTH: i32 = 560;
-const BAR_WIDTH: i32 = 460;
+const BAR_WIDTH: i32 = 220;
 /// For the panel to leave the screen and the focus to go back to the app.
 const HAND_OVER: Duration = Duration::from_millis(160);
 /// Whoever pressed a key this recently is typing, and the next Tab belongs to
@@ -124,6 +124,7 @@ struct Bar {
     watch: gtk::Button,
     arrows: [gtk::DrawingArea; 2],
     stop: gtk::Button,
+    stop_words: gtk::Box,
 }
 
 struct Header {
@@ -235,13 +236,14 @@ fn suggestions(mode: Mode) -> [(Icon, &'static str); ROWS] {
 impl Bar {
     fn new() -> Bar {
         let bar = Bar {
-            view: row(10),
-            mark: Mark::new(30),
+            view: row(6),
+            mark: Mark::new(24),
             step: label("", "doing"),
             time: label("", "quiet"),
             watch: gtk::Button::new(),
             arrows: [icon(Icon::Up, 14), icon(Icon::Down, 14)],
             stop: gtk::Button::new(),
+            stop_words: row(6),
         };
         bar.view.style_context().add_class("bar");
         cut_to_fit(&bar.step);
@@ -256,10 +258,11 @@ impl Bar {
         bar.show_watching(false);
         let face = row(6);
         face.add(&icon(Icon::Stop, 14));
-        face.add(&label("Stop", "name"));
+        bar.stop_words.add(&label("Stop", "name"));
         for _ in 0..2 {
-            face.add(&key_cap("Esc"));
+            bar.stop_words.add(&key_cap("Esc"));
         }
+        face.add(&bar.stop_words);
         bar.stop.add(&face);
         bar.stop.style_context().add_class("stop");
         name_it(&bar.stop, "Stop, or press Esc twice");
@@ -269,6 +272,12 @@ impl Bar {
         bar.view.add(&bar.watch);
         bar.view.add(&bar.stop);
         bar
+    }
+
+    /// Alone it is small: what can be done without is left out.
+    fn set_alone(&self, alone: bool) {
+        self.time.set_visible(!alone);
+        self.stop_words.set_visible(!alone);
     }
 
     fn show_watching(&self, on: bool) {
@@ -464,6 +473,7 @@ impl Ui {
         } else {
             style.remove_class("pill");
         }
+        self.bar.set_alone(only_bar);
         self.card
             .set_size_request(if only_bar { BAR_WIDTH } else { WIDTH }, -1);
         self.composer.set_placeholder(if talked {
@@ -847,7 +857,9 @@ impl Ui {
     }
 
     fn set_status(&self, text: &str) {
-        self.bar.step.set_text(&words::capitalized(text));
+        let text = words::capitalized(text);
+        self.bar.step.set_text(&text);
+        self.bar.step.set_tooltip_text(Some(&text));
     }
 
     /// Shows or hides the steps above the bar while it works.
