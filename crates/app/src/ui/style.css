@@ -158,7 +158,7 @@ window.freefall { background: transparent; }
   margin: 0;
 }
 
-.card .thread { padding: 10px 14px 14px 9px; }
+.card .thread { padding: 10px 14px 14px 4px; }
 .card .you {
   background-color: @lifted;
   border-radius: 14px;
