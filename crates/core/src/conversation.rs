@@ -6,6 +6,8 @@ use crate::words;
 const EXCHANGES: usize = 8;
 const STEPS: usize = 12;
 const CHARS: usize = 800;
+const NOTES: usize = 5;
+const NOTED_CHARS: usize = 3000;
 
 #[derive(Default)]
 pub struct Conversation {
@@ -16,11 +18,19 @@ pub struct Conversation {
 struct Running {
     user: String,
     steps: Vec<String>,
+    notes: Vec<String>,
     said: Vec<String>,
 }
 
 fn cut(text: &str) -> String {
     text.chars().take(CHARS).collect()
+}
+
+/// Of too many notes the newest stay.
+fn newest(notes: &[String]) -> String {
+    let notes = notes[notes.len().saturating_sub(NOTES)..].join(" | ");
+    let extra = notes.chars().count().saturating_sub(NOTED_CHARS);
+    notes.chars().skip(extra).collect()
 }
 
 impl Conversation {
@@ -40,6 +50,7 @@ impl Conversation {
         self.now = Some(Running {
             user: user.into(),
             steps: Vec::new(),
+            notes: Vec::new(),
             said: Vec::new(),
         });
     }
@@ -47,6 +58,12 @@ impl Conversation {
     pub fn did(&mut self, step: &str) {
         if let Some(now) = &mut self.now {
             now.steps.push(words::short(step));
+        }
+    }
+
+    pub fn noted(&mut self, text: &str) {
+        if let Some(now) = &mut self.now {
+            now.notes.push(text.into());
         }
     }
 
@@ -68,6 +85,7 @@ impl Conversation {
         self.past.push(Exchange {
             user: cut(&now.user),
             did: cut(&steps.join(", ")),
+            noted: newest(&now.notes),
             answer: cut(now.said.join(" ").trim()),
             ok,
         });
@@ -94,6 +112,7 @@ mod tests {
         let ada = Exchange {
             user: "add Ada".into(),
             did: "click “Add”, type “Ada”".into(),
+            noted: String::new(),
             answer: "Added Ada.".into(),
             ok: true,
         };
@@ -119,11 +138,44 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_request_keeps_its_notes() {
+        let mut c = Conversation::default();
+        c.begin("book the hotel from the mail");
+        c.noted("hotel: Lindenhof");
+        c.noted("from 3 to 5 May");
+        c.end(false, "Stopped");
+        assert_eq!(c.past()[0].noted, "hotel: Lindenhof | from 3 to 5 May");
+        c.begin("continue");
+        c.end(true, "Booked.");
+        assert_eq!(c.past()[0].noted, "hotel: Lindenhof | from 3 to 5 May");
+        assert_eq!(c.past()[1].noted, "");
+    }
+
+    #[test]
+    fn of_too_many_notes_the_newest_stay() {
+        let mut c = Conversation::default();
+        c.begin("x");
+        (0..9).for_each(|n| c.noted(&format!("note {n}")));
+        c.end(true, "ok");
+        assert_eq!(
+            c.past()[0].noted,
+            "note 4 | note 5 | note 6 | note 7 | note 8"
+        );
+        c.begin("y");
+        c.noted(&"é".repeat(5000));
+        c.noted("last");
+        c.end(true, "ok");
+        assert_eq!(c.past()[1].noted.chars().count(), NOTED_CHARS);
+        assert!(c.past()[1].noted.ends_with("é | last"));
+    }
+
+    #[test]
     fn a_new_chat_forgets_the_running_request_too() {
         let mut c = Conversation::default();
         c.begin("x");
         c.clear();
         c.did("click");
+        c.noted("fact");
         c.end(true, "done");
         assert!(c.is_empty());
     }

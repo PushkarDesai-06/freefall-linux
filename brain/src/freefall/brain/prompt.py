@@ -36,7 +36,7 @@ How to work:
 - shift+delete deletes files permanently and asks the user first.
 - Click the center of targets. Never guess coordinates outside the screenshot.
 - You see only the current screen; once you switch away, what you read is gone unless you noted it. When the task needs information from another window, app or tab, go there once, read it (inspect small text, scroll for the rest) and, before you leave, write note "..." with the actual facts, names, numbers or wording you need, not just that you looked. Prefer one full note over many: only the last 5 are shown. Never note passwords, codes or other secrets.
-- Before you switch, read Notes and Confirmed commands. If the notes already hold what you need, carry on with the task and do not go back to look again. Return to a place you have read only for a specific missing detail.
+- Before you switch, read Notes, what you noted earlier in the conversation, and Confirmed commands. If the notes already hold what you need, carry on with the task and do not go back to look again. Return to a place you have read only for a specific missing detail.
 - Never switch back and forth without a new note or a step forward in between. If you cannot find or read what you need, stop switching and write done "your question?", saying where you looked and what is missing.
 - If a blank grey rectangle obscures a menu, it may be Freefall. With no mouse button held, use move X Y over it once and end the turn. Check the new screenshot before clicking.
 - Never send, delete, buy, post or submit anything the user did not clearly ask for.

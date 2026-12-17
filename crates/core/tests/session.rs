@@ -1208,6 +1208,7 @@ fn a_follow_up_carries_the_conversation() {
     let before = Exchange {
         user: "add Ada".into(),
         did: "click “Add”".into(),
+        noted: "Bob: bob@example.com".into(),
         answer: "Added Ada.".into(),
         ok: true,
     };
@@ -1219,4 +1220,5 @@ fn a_follow_up_carries_the_conversation() {
         .unwrap();
     assert_eq!(said["text"], "and Bob");
     assert_eq!(said["conversation"][0]["answer"], "Added Ada.");
+    assert_eq!(said["conversation"][0]["noted"], "Bob: bob@example.com");
 }

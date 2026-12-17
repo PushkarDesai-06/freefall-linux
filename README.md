@@ -146,7 +146,8 @@ stops it as well.
 
 Freefall remembers the conversation, so you can go on with "now do the same for Bob" or "undo that", also after
 changing the mode, app or model. It may ask you something back; your next message answers it. Press "New chat" to
-start over. The conversation is kept in memory only and is gone when Freefall quits.
+start over. It also remembers what it noted from other windows, so "continue" after a stop picks up where it was. The
+conversation and the notes are kept in memory only and are gone when Freefall quits.
 
 From a terminal, in the same conversation:
 
