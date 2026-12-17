@@ -121,6 +121,9 @@ pub struct SessionCreate {
 pub struct Exchange {
     pub user: String,
     pub did: String,
+    /// What it wrote down to remember, from the screen or not.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub noted: String,
     pub answer: String,
     /// False when it was stopped or failed.
     pub ok: bool,

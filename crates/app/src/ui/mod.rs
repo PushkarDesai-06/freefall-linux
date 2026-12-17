@@ -1201,6 +1201,7 @@ impl Ui {
                 self.tell_caller(text);
             }
             Update::Note(text) => {
+                self.conversation.borrow_mut().noted(&text);
                 self.thread.step(&text, false);
                 self.tell_caller(text);
             }

@@ -101,6 +101,7 @@ fn everything_the_app_sends_fits_the_spec() {
     let before = [Exchange {
         user: "add Ada".into(),
         did: String::new(),
+        noted: "Ada: ada@example.com".into(),
         answer: "Added Ada.".into(),
         ok: true,
     }];
