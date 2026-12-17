@@ -9,7 +9,7 @@ subscription you already have.
   <img src="assets/models.png" width="420" alt="The model list, with Claude Code and Codex models and a switch for fast mode">
 </p>
 <p align="center">
-  <img src="assets/bar.png" width="345" alt="The small bar shown while Freefall works, with the current step and a Stop button">
+  <img src="assets/bar.png" width="165" alt="The small bar shown while Freefall works, with the current step and a Stop button">
   <img src="assets/question.png" width="420" alt="Freefall asking before it adds Ada Lovelace to the guest list">
 </p>
 

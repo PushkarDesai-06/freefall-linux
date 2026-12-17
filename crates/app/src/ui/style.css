@@ -19,7 +19,13 @@ window.freefall { background: transparent; }
   padding: 12px;
   font-size: 14px;
 }
-.card.pill { border-radius: 26px; padding: 8px 10px; }
+.card.pill { border-radius: 22px; padding: 5px 6px; background-color: alpha(@ground, 0.75); }
+.card.pill .icon { color: @text; }
+.card.pill .doing { font-size: 13px; }
+.card.pill button.flat { padding: 2px 4px; }
+.card.pill button.stop { padding: 2px 6px; background-color: alpha(@lifted, 0.7); }
+.card.pill button.stop:hover { background-color: #383D49; }
+.card.pill button.stop .icon { color: #FF8FA3; }
 .card.appear { animation: appear 160ms ease-out; }
 
 .card label { color: @text; }

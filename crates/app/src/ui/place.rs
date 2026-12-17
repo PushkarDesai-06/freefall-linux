@@ -255,13 +255,13 @@ mod tests {
         w: 1850.0,
         h: 1060.0,
     };
-    const BAR: Size = (460.0, 48.0);
+    const BAR: Size = (220.0, 40.0);
     const PANEL: Size = (560.0, 490.0);
 
     #[test]
     fn the_usual_place_is_the_middle_of_the_bottom() {
         assert_eq!(margins(usual(AREA), PANEL, AREA), (645, FROM_BOTTOM));
-        assert_eq!(margins(usual(AREA), BAR, AREA), (695, FROM_BOTTOM));
+        assert_eq!(margins(usual(AREA), BAR, AREA), (815, FROM_BOTTOM));
     }
 
     #[test]
