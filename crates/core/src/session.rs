@@ -1427,8 +1427,11 @@ impl<T: Transport, D: Desktop> Session<T, D> {
                 return active;
             }
         }
-        let drive = self.cfg.mode == Mode::Drive;
-        if let Some(window) = self.aimed().filter(allowed).filter(|w| !drive || seen(w)) {
+        // As capture shows it: the display, and in Background a hidden
+        // window worked in, never one showing on another screen.
+        let background = self.cfg.mode == Mode::Background;
+        let pictured = |w: &Window| seen(w) || (background && !w.visible);
+        if let Some(window) = self.aimed().filter(allowed).filter(pictured) {
             return Some(window);
         }
         match scope {
@@ -1462,6 +1465,13 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         };
         let done = Outcome::Done(json!({ "via": "workspace", "workspace": n }));
         if n == window.workspace {
+            if self.cfg.mode == Mode::Drive && !window.visible {
+                // Drive follows the window, here too.
+                self.abort.check()?;
+                self.desktop
+                    .show_workspace(n)
+                    .map_err(|e| format!("input_failed: {e}"))?;
+            }
             self.aim_at(Some(&window));
             return Ok(done);
         }
@@ -1504,10 +1514,10 @@ impl<T: Transport, D: Desktop> Session<T, D> {
     /// After a move that landed on another screen: back to where the window
     /// was, only if nothing about it or the windows there has changed since.
     fn put_back(&mut self, now: &Window, was: &Window, before: &Layout) -> bool {
-        let then: Vec<WindowId> = before
+        let then: Vec<(WindowId, Process)> = before
             .on(was.workspace, Some(was.id))
             .iter()
-            .map(|w| w.id)
+            .map(|w| (w.id, w.process))
             .collect();
         let Ok(layout) = Layout::read(&mut self.desktop) else {
             return false;
@@ -1515,7 +1525,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         let unchanged = layout
             .on(was.workspace, Some(was.id))
             .iter()
-            .all(|w| then.contains(&w.id));
+            .all(|w| then.contains(&(w.id, w.process)));
         if !unchanged
             || self.abort.check().is_err()
             || self.desktop.grouped_with(now) != Ok(0)

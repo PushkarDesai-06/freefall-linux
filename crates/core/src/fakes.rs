@@ -47,6 +47,8 @@ pub struct State {
     pub grouped: Vec<(WindowId, usize)>,
     /// A workspace made by a move opens on this display.
     pub new_workspaces_on: Option<u32>,
+    /// Takes the place of the window with its id during the next move.
+    pub after_move: Option<Window>,
 }
 
 #[derive(Clone, Default)]
@@ -348,6 +350,14 @@ impl Desktop for FakeDesktop {
         };
         if !moved {
             return Err("stale_target: the window is gone".into());
+        }
+        let replaced = self.state.borrow_mut().after_move.take();
+        if let Some(new) = replaced {
+            let mut s = self.state.borrow_mut();
+            match s.windows.iter_mut().find(|w| w.id == new.id) {
+                Some(old) => *old = new,
+                None => s.windows.push(new),
+            }
         }
         if follow {
             return self.show_workspace(workspace);

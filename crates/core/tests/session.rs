@@ -1515,3 +1515,51 @@ fn one_app_moves_the_window_it_has_left_when_the_one_worked_in_closes() {
     assert_eq!(workspace_of(&t, 3), 2);
     assert_eq!(workspace_of(&t, 2), 1, "Mail is not this app's");
 }
+
+#[test]
+fn background_never_moves_a_window_showing_on_another_screen() {
+    let mut t = Test::new(Mode::Background, screen());
+    let mut files = window(3, 30, "Files", RECT);
+    (files.display, files.workspace) = (1, 5);
+    {
+        let mut s = t.state.borrow_mut();
+        s.windows.push(files);
+        s.active = Some(WindowId(3));
+    }
+    t.session.ask("do it").unwrap();
+    t.emit(
+        "task.updated",
+        json!({"task_id": 1, "state": "active", "title": "do it"}),
+    );
+    t.pump();
+    assert_eq!(t.line("movetoworkspace 7"), err("no_window"));
+    assert_eq!(workspace_of(&t, 3), 5);
+    assert!(t.log().is_empty());
+}
+
+#[test]
+fn drive_shows_the_window_that_already_has_a_workspace_of_its_own() {
+    let mut t = crowded(Mode::Drive, screen());
+    t.state.borrow_mut().windows[1].workspace = 4;
+    assert_eq!(t.line("workspace 3"), Ok("workspace".into()));
+    assert_eq!(t.line("movetoworkspace empty"), Ok("workspace".into()));
+    assert_eq!(t.log(), ["show workspace 3", "show workspace 1"]);
+    assert_eq!(workspace_of(&t, 1), 1, "nothing moved");
+}
+
+#[test]
+fn a_window_put_back_never_joins_another_program_that_took_an_old_address() {
+    let mut t = crowded(Mode::Background, screen());
+    {
+        let mut s = t.state.borrow_mut();
+        s.new_workspaces_on = Some(1);
+        s.after_move = Some(window(2, 99, "Files", RECT));
+    }
+    assert_eq!(t.line("movetoworkspace empty"), err("off_target_display"));
+    assert_eq!(t.log(), ["move Notes to workspace 2 quietly"]);
+    assert_eq!(
+        workspace_of(&t, 1),
+        2,
+        "left where it landed, not beside Files"
+    );
+}
