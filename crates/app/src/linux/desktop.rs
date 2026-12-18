@@ -292,6 +292,19 @@ impl Desktop for Linux {
             .collect()
     }
 
+    /// Hidden windows too, and none left out: a window that cannot be
+    /// told apart from others fails the whole answer.
+    fn every_window(&mut self) -> Result<Vec<Window>, String> {
+        let clients = self.hypr.every_client(&self.hypr.monitors()?)?;
+        clients
+            .iter()
+            .map(|(client, visible)| {
+                self.window(client, *visible)
+                    .ok_or_else(|| "could not tell which program owns a window".to_string())
+            })
+            .collect()
+    }
+
     fn active(&mut self) -> Option<WindowId> {
         self.hypr.active()
     }
@@ -583,6 +596,33 @@ impl Desktop for Linux {
             self.abort.sleep(Duration::from_millis(20))?;
         }
         Ok(())
+    }
+
+    fn shown_workspaces(&mut self) -> Result<Vec<(u32, i64)>, String> {
+        let shown = |m: Monitor| Some((u32::try_from(m.id).ok()?, m.active_workspace.id));
+        Ok(self
+            .hypr
+            .monitors()?
+            .into_iter()
+            .filter_map(shown)
+            .collect())
+    }
+
+    fn grouped_with(&mut self, window: &Window) -> Result<usize, String> {
+        self.hypr.grouped_with(window.id)
+    }
+
+    fn show_workspace(&mut self, workspace: i64) -> Result<(), String> {
+        self.hypr.show_workspace(workspace)
+    }
+
+    fn move_to_workspace(
+        &mut self,
+        window: &Window,
+        workspace: i64,
+        follow: bool,
+    ) -> Result<(), String> {
+        self.hypr.move_to_workspace(window.id, workspace, follow)
     }
 
     fn open(&mut self, name: &str, focus: bool) -> Result<Opened, String> {

@@ -222,6 +222,8 @@ class Session:
         held = d.get("held", [])
         if not isinstance(held, list) or not all(isinstance(k, str) for k in held):
             raise ValueError("invalid held keys")
+        # Each report is whole: a summary it leaves out is no longer true.
+        self.state.pop("workspaces", None)
         self.state.update(d)
         if "drive_consent" in d:
             self.consent = d["drive_consent"] is True

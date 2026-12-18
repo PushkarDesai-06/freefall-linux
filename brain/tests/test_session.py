@@ -366,3 +366,16 @@ def test_an_announced_step_is_put_to_the_user_in_its_words(monkeypatch):
             assert len(p.calls) == 1, "a no ends the task"
 
     asyncio.run(run())
+
+
+def test_a_report_without_workspaces_forgets_the_old_summary():
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "client.state", held=[], workspaces="1 (shown): Notes, Mail")
+            while s.state.get("workspaces") is None:
+                await asyncio.sleep(0.01)
+            await send(ws, "client.state", held=[])
+            while "workspaces" in s.state:
+                await asyncio.sleep(0.01)
+
+    asyncio.run(asyncio.wait_for(run(), 5))

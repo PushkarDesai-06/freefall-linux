@@ -197,4 +197,28 @@ pub trait Desktop {
     /// Launch an app or folder, or find its window. `focus`: bring it to the
     /// user as well (Drive mode).
     fn open(&mut self, name: &str, focus: bool) -> Result<Opened, String>;
+
+    /// Every window, as `windows` gives them, or why the desktop would not
+    /// say. Decisions about whose windows are where use this: an empty list
+    /// must mean no windows, never an unanswered question.
+    fn every_window(&mut self) -> Result<Vec<Window>, String> {
+        Ok(self.windows())
+    }
+    /// The workspace each display shows now: (display, workspace).
+    fn shown_workspaces(&mut self) -> Result<Vec<(u32, i64)>, String>;
+    /// How many other windows share a group (tabs of windows) with this
+    /// one. Moving a grouped window to another workspace moves its group.
+    fn grouped_with(&mut self, _window: &Window) -> Result<usize, String> {
+        Ok(0)
+    }
+    /// Show this workspace, made if it is not there yet.
+    fn show_workspace(&mut self, workspace: i64) -> Result<(), String>;
+    /// Put one window on another workspace and nothing else. `follow`: show
+    /// that workspace as well (Drive mode).
+    fn move_to_workspace(
+        &mut self,
+        window: &Window,
+        workspace: i64,
+        follow: bool,
+    ) -> Result<(), String>;
 }

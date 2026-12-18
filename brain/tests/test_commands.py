@@ -117,6 +117,10 @@ def test_every_command_has_one_strict_spelling():
         "task done 4": "task done 4",
         "clear": "clear",
         "open 'Text Editor'": 'open "Text Editor"',
+        "workspace 3": "workspace 3",
+        "Workspace EMPTY": "workspace empty",
+        "move_to_workspace 2": "movetoworkspace 2",
+        "movetoworkspacesilent empty": "movetoworkspace empty",
     }.items():
         assert format_command(parse_line(loose, width=100, height=100, elements=table)) == strict, loose
 
@@ -124,3 +128,11 @@ def test_every_command_has_one_strict_spelling():
 def test_only_modifiers_can_be_held():
     assert isinstance(parse_line("hold delete"), Rejected)
     assert isinstance(parse_line("release delete"), Command)
+
+
+def test_workspace_lines_take_a_number_or_empty():
+    for bad in ["workspace", "workspace 0", "workspace 101", "workspace -1", "workspace special:music",
+                "movetoworkspace next", "movetoworkspace 2 3", "workspace ²", "workspace ٣",
+                "workspace " + "9" * 5000]:
+        assert isinstance(parse_line(bad), Rejected), bad
+    assert parse_line("Workspace switching is slow here.") is None

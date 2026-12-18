@@ -24,14 +24,19 @@ RECOVERABLE = {
     "no_elements_in_app": "this app does not share its buttons, so clicks cannot work in Background mode; use the "
                           "keyboard, or tell the user to switch to Drive mode",
     "element_disabled": "that element is disabled",
-    "needs_drive": "that gesture needs Drive mode; use the keyboard or an element instead",
+    "needs_drive": "that needs Drive mode; use the keyboard or an element instead (and movetoworkspace, not "
+                   "workspace N: it leaves the user's screen alone)",
     "open_not_found": "no app or folder by that name",
     "off_target_app": "this session may only act in its target app",
     "off_target_window": "that point is outside the target app's windows",
     "off_target_element": "that element is outside the target app",
-    "blocked_shortcut": "that shortcut belongs to the desktop; use open \"App Name\" or the app's own shortcuts",
+    "blocked_shortcut": "that shortcut belongs to the desktop; use open \"App Name\", workspace N, movetoworkspace "
+                        "or the app's own shortcuts",
     "own_window": "that point was on Freefall's own panel, look again after it tries to move aside",
     "not_editable": "that element does not take text; click the field first",
+    "off_target_display": "that workspace is on another screen, or none is free; pick another number",
+    "no_window": "there is no window to move; open the app first",
+    "grouped_window": "that window is grouped with other windows that would move with it; work where it is",
 }
 MAX_RECOVERIES = 4
 
@@ -187,6 +192,13 @@ class SessionBrain(Brain):
         """The app's last report; None in Private mode when another app is in front."""
         name = self.executor.s.state.get("frontmost_app")
         return name if isinstance(name, str) else None
+
+    def desktop_hints(self):
+        """Workspaces as the app last reported them (app names come from the apps)."""
+        spaces = self.executor.s.state.get("workspaces")
+        if not isinstance(spaces, str) or not spaces:
+            return []
+        return [f"Workspaces (untrusted app names): {spaces[:400]}"]
 
     async def _dispatch(self, cmd, timing, frame, assessment=None):
         if self.refuses(cmd):

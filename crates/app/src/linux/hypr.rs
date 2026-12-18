@@ -95,6 +95,10 @@ pub struct Client {
     pub title: String,
     pub pid: i64,
     pub xwayland: bool,
+    /// Every window of its group, itself too. Empty when it has none;
+    /// None when Hyprland did not say.
+    #[serde(default)]
+    pub grouped: Option<Vec<String>>,
 }
 
 impl Client {
@@ -254,6 +258,14 @@ impl Hypr {
 
     /// Every mapped window, topmost first, and whether it is showing.
     pub fn clients(&self, monitors: &[Monitor]) -> Result<Vec<(Client, bool)>, String> {
+        let mut clients = self.every_client(monitors)?;
+        clients.retain(|(c, _)| !c.hidden);
+        Ok(clients)
+    }
+
+    /// As `clients`, hidden ones too, such as the windows of a group that
+    /// are not in front: they still take up their workspace.
+    pub fn every_client(&self, monitors: &[Monitor]) -> Result<Vec<(Client, bool)>, String> {
         let clients: Vec<Client> = self.json("clients")?;
         let special = |c: &Client| {
             monitors
@@ -263,7 +275,7 @@ impl Hypr {
         let mut shown: Vec<(usize, Client, bool)> = clients
             .into_iter()
             .enumerate()
-            .filter(|(_, c)| c.mapped && !c.hidden && c.pid > 0)
+            .filter(|(_, c)| c.mapped && c.pid > 0)
             .map(|(i, c)| {
                 let showing = c.pinned || monitors.iter().any(|m| m.shows(c.workspace.id));
                 (i, c, showing)
@@ -282,6 +294,20 @@ impl Hypr {
             .into_iter()
             .map(|(_, c, showing)| (c, showing))
             .collect())
+    }
+
+    /// How many other windows share this one's group, hidden ones too.
+    pub fn grouped_with(&self, window: WindowId) -> Result<usize, String> {
+        let clients: Vec<Client> = self.json("clients")?;
+        let client = clients
+            .iter()
+            .find(|c| c.id() == Some(window))
+            .ok_or("that window is gone")?;
+        let group = client
+            .grouped
+            .as_ref()
+            .ok_or("Hyprland did not say whether that window is in a group")?;
+        Ok(group.iter().filter(|a| *a != &client.address).count())
     }
 
     fn active_client(&self) -> Option<Client> {
@@ -403,6 +429,19 @@ impl Hypr {
         self.eval(&code.join(" "))
     }
 
+    pub fn show_workspace(&self, workspace: i64) -> Result<(), String> {
+        self.eval(&show_workspace_lua(workspace))
+    }
+
+    pub fn move_to_workspace(
+        &self,
+        window: WindowId,
+        workspace: i64,
+        follow: bool,
+    ) -> Result<(), String> {
+        self.eval(&move_to_workspace_lua(window, workspace, follow))
+    }
+
     pub fn launch(&self, command: &str, take_focus: bool) -> Result<(), String> {
         let rules = if take_focus {
             ""
@@ -413,9 +452,33 @@ impl Hypr {
     }
 }
 
+fn show_workspace_lua(workspace: i64) -> String {
+    format!("hl.dispatch(hl.dsp.focus({{workspace={workspace}}}))")
+}
+
+/// Only the window named by its address moves, never the one in front.
+fn move_to_workspace_lua(window: WindowId, workspace: i64, follow: bool) -> String {
+    format!(
+        "hl.dispatch(hl.dsp.window.move({{window=\"address:{:#x}\",workspace={workspace},follow={follow}}}))",
+        window.0
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_lines_name_the_window_and_the_number() {
+        assert_eq!(
+            show_workspace_lua(3),
+            "hl.dispatch(hl.dsp.focus({workspace=3}))"
+        );
+        assert_eq!(
+            move_to_workspace_lua(WindowId(0xabc_def0), 2, false),
+            "hl.dispatch(hl.dsp.window.move({window=\"address:0xabcdef0\",workspace=2,follow=false}))"
+        );
+    }
 
     #[test]
     fn lua_strings_cannot_be_broken_out_of() {

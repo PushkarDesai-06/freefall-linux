@@ -34,6 +34,34 @@ pub enum Shape {
     Highlight { x: i64, y: i64, w: i64, h: i64 },
 }
 
+/// Where a workspace line goes: a numbered workspace, or one with no windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceAt {
+    Number(i64),
+    Empty,
+}
+
+impl WorkspaceAt {
+    fn parse(word: &str) -> Result<WorkspaceAt, String> {
+        match word {
+            "empty" => Ok(WorkspaceAt::Empty),
+            n => match n.parse() {
+                Ok(n @ 1..=MAX_WORKSPACE) => Ok(WorkspaceAt::Number(n)),
+                _ => Err(format!("workspace takes 1-{MAX_WORKSPACE} or empty")),
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for WorkspaceAt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WorkspaceAt::Number(n) => write!(f, "{n}"),
+            WorkspaceAt::Empty => f.write_str("empty"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Line {
     Move {
@@ -83,6 +111,14 @@ pub enum Line {
     Open {
         name: String,
     },
+    /// Show another workspace.
+    ShowWorkspace {
+        at: WorkspaceAt,
+    },
+    /// Put the window worked in on another workspace.
+    MoveToWorkspace {
+        at: WorkspaceAt,
+    },
     PressElement {
         n: u32,
     },
@@ -115,6 +151,7 @@ pub enum Line {
 pub const MAX_TYPE_CHARS: usize = 2_000;
 pub const MAX_OPEN_CHARS: usize = 200;
 pub const MAX_WAIT_MS: u64 = 10_000;
+pub const MAX_WORKSPACE: i64 = 100;
 
 impl Line {
     /// Lines that change something outside Freefall. Guide mode refuses these.
@@ -303,6 +340,12 @@ pub fn parse(line: &str) -> Result<Line, String> {
             }
             Line::Open { name }
         }
+        "workspace" => Line::ShowWorkspace {
+            at: WorkspaceAt::parse(rest)?,
+        },
+        "movetoworkspace" => Line::MoveToWorkspace {
+            at: WorkspaceAt::parse(rest)?,
+        },
         "point" if on_element => {
             let (n, label) = element(rest)?;
             Line::PointElement {
@@ -492,6 +535,18 @@ mod tests {
                 Line::Show(Shape::Circle { x: 5, y: 6, r: 7 }),
             ),
             ("clear", Line::Clear),
+            (
+                "workspace 3",
+                Line::ShowWorkspace {
+                    at: WorkspaceAt::Number(3),
+                },
+            ),
+            (
+                "movetoworkspace empty",
+                Line::MoveToWorkspace {
+                    at: WorkspaceAt::Empty,
+                },
+            ),
             (r#"say "hi""#, Line::Say { text: "hi".into() }),
             (r#"task add "x""#, Line::BrainOnly),
         ] {
@@ -524,6 +579,14 @@ mod tests {
             r#"open """#,
             "clear all",
             "point 5",
+            "workspace",
+            "workspace 0",
+            "workspace 101",
+            "workspace -1",
+            "workspace special:music",
+            "workspace 3 4",
+            "movetoworkspace",
+            "movetoworkspace next",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
@@ -540,6 +603,8 @@ mod tests {
             r#"type "x""#,
             "move 1 2",
             "press #1",
+            "workspace 2",
+            "movetoworkspace empty",
         ] {
             assert!(parse(line).unwrap().acts(), "{line}");
         }
