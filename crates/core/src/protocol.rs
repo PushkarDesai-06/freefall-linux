@@ -197,6 +197,10 @@ pub struct ClientState {
     /// None: not known right now.
     pub pointer: Option<Point>,
     pub drive_consent: bool,
+    /// Workspaces and the apps on them; with a target app, only how crowded
+    /// its own workspace is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspaces: Option<String>,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq, Default)]

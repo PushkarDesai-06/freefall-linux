@@ -11,6 +11,10 @@ One command per line; a line is executed as soon as its newline arrives.
     task add "..." | task activate ID | task done ID | note "..."
     open "Safari" | open "Downloads"  (open or bring forward an app, or open a
                                        folder; the client resolves the name)
+    workspace N | workspace empty      (Drive: show workspace N or an empty one)
+    movetoworkspace N | movetoworkspace empty
+                                      (put the window worked in on workspace N or
+                                       on an empty one; joining windows asks)
     press #N | click #N  type #N "text"  focus #N   (act on element N of the
                                                      accessibility table)
     point X Y ["label"] | point #N ["label"]        (Guide: show, never act)
@@ -37,18 +41,23 @@ INK_VERBS = {"circle", "arrow", "highlight", "clear"}
 VERBS = {
     "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
     "wait", "inspect", "say", "done", "task", "note", "point", "focus", "open", "ink", "final",
+    "workspace", "movetoworkspace",
 } | INK_VERBS
 VERB_ALIASES = {
     "doubleclick": "double", "double_click": "double", "dblclick": "double",
     "rightclick": "click", "right_click": "click", "mouse_move": "move", "hover": "move",
     "key": "press", "hotkey": "press", "keypress": "press", "sleep": "wait",
     "finish": "done", "write": "type",
+    "move_to_workspace": "movetoworkspace", "movetoworkspacesilent": "movetoworkspace",
+    "switch_workspace": "workspace",
 }
 # Commands that change the outside world (used by safety and timing).
 # Element commands (internal verbs; the wire line is `press #N`, `type #N "..."`,
 # `focus #N`). They act on an accessibility element by its id in the table.
 ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
-MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open"} | ELEMENT_VERBS
+WORKSPACE_VERBS = {"workspace", "movetoworkspace"}
+MAX_WORKSPACE = 100
+MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open"} | WORKSPACE_VERBS | ELEMENT_VERBS
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 # Guide mode shows, it never acts: `point X Y` (point_at), `point #N`
 # (el_point) and ink only draw on the client's overlay.
@@ -404,6 +413,14 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
 
     tokens = [t for t in re.split(r"[\s,]+", rest) if t]
 
+    if verb in WORKSPACE_VERBS:
+        to = tokens[0].lower() if len(tokens) == 1 else None
+        if to is not None and to.isdigit() and 1 <= int(to) <= MAX_WORKSPACE:
+            return Command(verb, {"to": int(to)}, raw, index)
+        if to == "empty":
+            return Command(verb, {"to": "empty"}, raw, index)
+        return None if m.group(1)[0].isupper() else bad(f"{verb} needs 1-{MAX_WORKSPACE} or empty")
+
     if verb in {"move", "double"}:
         xy = _nums(tokens, 2)
         if xy is None:
@@ -569,6 +586,8 @@ def format_command(cmd: Command) -> str:
         return f"{verb} {a['key']}" + (f" {a['button']}" if a["key"] == "mouse" else "")
     if verb == "wait":
         return f"wait {a['ms']}"
+    if verb in WORKSPACE_VERBS:
+        return f"{verb} {a['to']}"
     if verb == "task":
         return f"task {a['op']} " + (quote(a["text"]) if a["op"] == "add" else str(a["id"]))
     return verb

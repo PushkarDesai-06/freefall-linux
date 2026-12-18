@@ -1222,3 +1222,182 @@ fn a_follow_up_carries_the_conversation() {
     assert_eq!(said["conversation"][0]["answer"], "Added Ada.");
     assert_eq!(said["conversation"][0]["noted"], "Bob: bob@example.com");
 }
+
+/// Notes and Mail share workspace 1, as tiling squeezes them side by side.
+fn crowded(mode: Mode, scope: Scope) -> Test {
+    Test::started(mode, scope)
+}
+
+fn workspace_of(t: &Test, id: u64) -> i64 {
+    let s = t.state.borrow();
+    s.windows
+        .iter()
+        .find(|w| w.id == WindowId(id))
+        .unwrap()
+        .workspace
+}
+
+#[test]
+fn drive_shows_another_workspace_or_an_empty_one() {
+    let mut t = crowded(Mode::Drive, screen());
+    assert_eq!(t.line("workspace 3"), Ok("workspace".into()));
+    assert_eq!(t.line("workspace empty"), Ok("workspace".into()));
+    assert_eq!(t.log(), ["show workspace 3", "show workspace 2"]);
+    assert_eq!(workspace_of(&t, 1), 1, "no window moved");
+    assert_eq!(workspace_of(&t, 2), 1, "no window moved");
+}
+
+#[test]
+fn only_drive_with_the_whole_screen_changes_what_the_user_sees() {
+    let mut t = crowded(Mode::Background, screen());
+    assert_eq!(t.line("workspace 2"), err("needs_drive"));
+    let mut t = crowded(Mode::Drive, notes_only());
+    assert_eq!(t.line("workspace 2"), err("off_target_app"));
+    let mut t = crowded(Mode::DryRun, screen());
+    assert_eq!(t.line("workspace 2"), Ok("dry-run".into()));
+    assert_eq!(t.line("movetoworkspace empty"), Ok("dry-run".into()));
+    let mut t = crowded(Mode::Guide, screen());
+    assert_eq!(t.line("workspace 2"), err("mode_unavailable"));
+    assert_eq!(t.line("movetoworkspace empty"), err("mode_unavailable"));
+    assert!(t.log().is_empty());
+}
+
+#[test]
+fn background_gives_the_window_a_workspace_of_its_own_behind_the_users_back() {
+    let mut t = crowded(Mode::Background, screen());
+    assert_eq!(t.line("movetoworkspace empty"), Ok("workspace".into()));
+    assert_eq!(t.log(), ["move Notes to workspace 2 quietly"]);
+    assert_eq!(workspace_of(&t, 2), 1, "Mail stays where it was");
+    assert_eq!(
+        t.state.borrow().shown,
+        0,
+        "the user's screen did not change"
+    );
+    std::thread::sleep(330 * MS);
+    t.pump();
+    assert_eq!(t.state.borrow().captures.last().unwrap(), "windows [1]");
+    assert_eq!(t.line("type \"hi\""), Ok("window-keys".into()));
+    assert_eq!(t.log(), ["type \"hi\" in Notes"]);
+
+    assert_eq!(
+        t.line("movetoworkspace empty"),
+        Ok("workspace".into()),
+        "it has one already"
+    );
+    assert!(t.log().is_empty());
+}
+
+#[test]
+fn drive_follows_the_window_it_moves() {
+    let mut t = crowded(Mode::Drive, screen());
+    assert_eq!(t.line("movetoworkspace empty"), Ok("workspace".into()));
+    assert_eq!(t.log(), ["move Notes to workspace 2", "show workspace 2"]);
+    assert_eq!(workspace_of(&t, 2), 1);
+}
+
+#[test]
+fn joining_the_users_windows_asks_first() {
+    let mut t = crowded(Mode::Background, screen());
+    t.state.borrow_mut().windows[1].workspace = 4;
+    t.send_line("movetoworkspace 4", None);
+    assert_eq!(t.result(), None);
+    assert!(matches!(
+        t.seen.last(),
+        Some(Update::Ask { question, last_step: false, .. })
+            if question == "move Notes to workspace 4, where Mail already is"
+    ));
+    t.session.answer("local-c1", false).unwrap();
+    assert_eq!(t.result(), Some(err("not_confirmed")));
+    assert_eq!(workspace_of(&t, 1), 1);
+
+    t.send_line("movetoworkspace 4", None);
+    assert_eq!(t.result(), None);
+    t.session.answer("local-c2", true).unwrap();
+    assert_eq!(t.result(), Some(Ok("workspace".into())));
+    assert_eq!(t.log(), ["move Notes to workspace 4 quietly"]);
+}
+
+#[test]
+fn a_yes_to_join_one_set_of_windows_is_not_a_yes_to_join_another() {
+    let mut t = crowded(Mode::Background, screen());
+    t.state.borrow_mut().windows[1].workspace = 4;
+    t.send_line("movetoworkspace 4", None);
+    assert_eq!(t.result(), None);
+    let mut files = window(3, 30, "Files", RECT);
+    files.workspace = 4;
+    t.state.borrow_mut().windows.push(files);
+    t.session.answer("local-c1", true).unwrap();
+    assert_eq!(t.result(), None, "asks again");
+    assert!(matches!(
+        t.seen.last(),
+        Some(Update::Ask { question, .. })
+            if question == "move Notes to workspace 4, where Mail, Files already are"
+    ));
+    assert!(t.log().is_empty());
+}
+
+#[test]
+fn with_confirmations_off_it_joins_without_asking() {
+    let mut t = Test::with(Config {
+        client: "test".into(),
+        mode: Mode::Background,
+        scope: screen(),
+        drive_consent: true,
+        confirmations: false,
+    });
+    t.session.ask("do it").unwrap();
+    t.pump();
+    t.state.borrow_mut().windows[1].workspace = 4;
+    assert_eq!(t.line("movetoworkspace 4"), Ok("workspace".into()));
+}
+
+fn workspaces_said(sent: &[(String, Value)]) -> Vec<String> {
+    sent.iter()
+        .filter(|(k, _)| k == "client.state")
+        .map(|(_, d)| d["workspaces"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn one_app_only_moves_that_app_and_hears_nothing_of_the_others() {
+    let mut t = Test::new(Mode::Background, notes_only());
+    t.session.ask("do it").unwrap();
+    let first = workspaces_said(&t.sent());
+    assert_eq!(first, ["Notes shares workspace 1 with 1 other window"]);
+    t.send_line("movetoworkspace empty", None);
+    let after = workspaces_said(&t.pump());
+    assert_eq!(after, ["Notes has workspace 2 to itself"]);
+    assert_eq!(t.log(), ["move Notes to workspace 2 quietly"]);
+    assert_eq!(workspace_of(&t, 2), 1, "Mail is not this app's");
+}
+
+#[test]
+fn the_whole_screen_tells_the_brain_which_apps_are_on_which_workspace() {
+    let mut t = Test::new(Mode::Background, screen());
+    t.state.borrow_mut().windows[1].title = "Bank statement".into();
+    t.session.ask("do it").unwrap();
+    assert_eq!(workspaces_said(&t.sent()), ["1 (shown): Notes, Mail"]);
+}
+
+#[test]
+fn ask_only_at_the_end_still_asks_when_the_windows_there_changed() {
+    let mut t = crowded(Mode::Background, screen());
+    t.state.borrow_mut().windows[1].workspace = 4;
+    t.send_line("movetoworkspace 4", None);
+    assert_eq!(t.result(), None);
+    let mut files = window(3, 30, "Files", RECT);
+    files.workspace = 4;
+    t.state.borrow_mut().windows.push(files);
+    t.session.allow_all("local-c1").unwrap();
+    assert_eq!(t.result(), None, "asks again");
+    assert!(t.log().is_empty());
+
+    t.session.answer("local-c1", true).unwrap();
+    assert_eq!(t.result(), Some(Ok("workspace".into())));
+    t.state.borrow_mut().windows[0].workspace = 1;
+    assert_eq!(
+        t.line("movetoworkspace 4"),
+        Ok("workspace".into()),
+        "the rest of the task does not ask"
+    );
+}

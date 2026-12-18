@@ -103,3 +103,29 @@ def test_session_brain_knows_background_mode_and_the_reported_front_app():
         assert not s.brain().cfg.background
     finally:
         s.tasks.close()
+
+
+def test_each_turn_hears_the_workspaces_as_they_are_now():
+    scripts = ["movetoworkspace empty\n", 'done "ok"\n']
+    brain, provider, backend, _ = make(scripts, background=True, app_response_timeout_s=0.05, early_done_threshold=None)
+    brain.cfg.dry_run = False
+    spaces = ["1 (shown): Notes, Mail"]
+    brain.desktop_hints = lambda: [f"Workspaces (untrusted app names): {spaces[0]}"]
+
+    async def run():
+        task = asyncio.create_task(brain.run("tidy up"))
+        while not backend.acted:
+            await asyncio.sleep(0.01)
+        spaces[0] = "1 (shown): Mail; 2: Notes"
+        return await task
+
+    asyncio.run(run())
+    assert backend.acted == ["movetoworkspace empty"]
+    assert "Workspaces (untrusted app names): 1 (shown): Notes, Mail" in provider.calls[0]["messages"][1].content
+    assert "Workspaces (untrusted app names): 1 (shown): Mail; 2: Notes" in provider.calls[1]["messages"][1].content
+
+
+def test_the_prompt_says_never_to_close_or_move_the_users_things():
+    assert "movetoworkspace empty" in prompt.SYSTEM_PROMPT
+    assert "write workspace empty first" in prompt.SYSTEM_PROMPT
+    assert "Never close windows, tabs or apps" in prompt.SYSTEM_PROMPT

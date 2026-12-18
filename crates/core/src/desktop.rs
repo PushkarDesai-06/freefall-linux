@@ -197,4 +197,17 @@ pub trait Desktop {
     /// Launch an app or folder, or find its window. `focus`: bring it to the
     /// user as well (Drive mode).
     fn open(&mut self, name: &str, focus: bool) -> Result<Opened, String>;
+
+    /// The workspace each display shows now: (display, workspace).
+    fn shown_workspaces(&mut self) -> Vec<(u32, i64)>;
+    /// Show this workspace, made if it is not there yet.
+    fn show_workspace(&mut self, workspace: i64) -> Result<(), String>;
+    /// Put one window on another workspace and nothing else. `follow`: show
+    /// that workspace as well (Drive mode).
+    fn move_to_workspace(
+        &mut self,
+        window: &Window,
+        workspace: i64,
+        follow: bool,
+    ) -> Result<(), String>;
 }

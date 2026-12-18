@@ -159,10 +159,24 @@ freefall ask "where do I change the theme?" --mode guide
 freefall stop
 ```
 
+## Workspaces
+
+When tiling squeezes the window it works in, Freefall can give that window a workspace of its own. It moves only that
+window, and only to a workspace with no windows on it. Your other windows stay where they are, and nothing is closed.
+
+| | Background | Drive |
+| --- | --- | --- |
+| Give the window its own workspace | Yes. Your screen stays as it is, and Freefall keeps working in the window there | Yes, and the screen follows the window |
+| Show another workspace | No | Yes, with "Whole screen" only |
+
+Before it moves a window onto a workspace that already has your windows, which would make them smaller, it asks you and
+names the apps there. With "Whole screen", the model is told which apps are on which workspace (their names, never the
+window titles). With one app picked, it only hears how many other windows share that app's workspace.
+
 ## What leaves your computer
 
 While it works, pictures of the screen (or of the one app you picked), the names of that app's buttons and
-fields, and your conversation with Freefall go to the company of the model you chose: OpenAI for Codex, Anthropic for
+fields, the names of the apps on each workspace (with "Whole screen" only), and your conversation with Freefall go to the company of the model you chose: OpenAI for Codex, Anthropic for
 Claude. Freefall asks before the first time for each. Nothing is sent while it is idle, and passwords in
 password fields are left out of the text. They can still show in a picture if the app shows them.
 
@@ -236,7 +250,8 @@ How it is built
 - crates/core/src/desktop.rs has the `Desktop` trait. It is everything a desktop must provide. Read its comments first:
   they say what each method promises. crates/core/src/fakes.rs is the version the tests use.
 - crates/app/src/linux/desktop.rs implements it for Hyprland, from these parts:
-  - hypr.rs: windows, focus, stacking order, shortcuts, and keys sent to a window in the background. Only for Hyprland.
+  - hypr.rs: windows, focus, stacking order, workspaces, shortcuts, and keys sent to a window in the background. Only
+    for Hyprland.
   - wayland.rs: pictures through wlr-screencopy, single windows through hyprland-toplevel-export, and the mouse and
     keyboard through wlr-virtual-pointer and virtual-keyboard.
   - access.rs: buttons and fields through AT-SPI. It should work on every desktop, but check how it matches windows
@@ -277,6 +292,8 @@ Rules you may not bend
   Drive mode, the `Guard` that is checked right before every key and button, and the one-app privacy limit.
 - If you cannot tell what is true, such as which window is on top or whether a field is a password field, return an
   error. Never guess.
+- A workspace step moves only the one window it is given, and never closes anything. The rule that asks before it joins
+  your windows lives in crates/core/src/session.rs, not in the desktop code.
 - Background mode must never take the focus or move the mouse. If my desktop cannot send keys to a window in the
   background, return `needs_drive` from those methods. Do not focus the window for a moment.
 - When only one app is shared, its picture may show only that app's own pixels. Do not cut it out of a picture of the

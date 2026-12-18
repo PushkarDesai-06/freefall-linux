@@ -1,6 +1,6 @@
 //! Command lines and error codes in plain words, for the window.
 
-use crate::lines::{self, Button, Line, Shape};
+use crate::lines::{self, Button, Line, Shape, WorkspaceAt};
 
 /// How a task ends that the user stopped, which is no failure.
 pub const STOPPED: &str = "Stopped";
@@ -171,6 +171,14 @@ fn say(line: &str, target: Option<&str>, quote: fn(&str) -> String) -> String {
         Ok(Line::ReleaseAll) => "let go of everything".into(),
         Ok(Line::Wait { .. }) => "wait".into(),
         Ok(Line::Open { name }) => format!("open {name}"),
+        Ok(Line::ShowWorkspace {
+            at: WorkspaceAt::Empty,
+        }) => "show an empty workspace".into(),
+        Ok(Line::ShowWorkspace { at }) => format!("show workspace {at}"),
+        Ok(Line::MoveToWorkspace {
+            at: WorkspaceAt::Empty,
+        }) => "give the window a workspace of its own".into(),
+        Ok(Line::MoveToWorkspace { at }) => format!("move the window to workspace {at}"),
         Ok(Line::PressElement { .. }) => format!(
             "press {}",
             target.map_or("a button".into(), |t| format!("“{}”", quote(t)))

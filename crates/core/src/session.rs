@@ -11,7 +11,7 @@ use crate::abort::{Abort, INTERRUPTED, StopReason};
 use crate::desktop::{
     Desktop, Element, ElementAction, Guard, Handle, LetGo, Process, Rect, Spot, Window, WindowId,
 };
-use crate::lines::{self, Line, Shape};
+use crate::lines::{self, Line, Shape, WorkspaceAt};
 use crate::media;
 use crate::plan::{self, Mapping};
 use crate::privacy::{self, Scope, Table};
@@ -19,6 +19,7 @@ use crate::protocol::*;
 use crate::risk;
 use crate::transport::{Incoming, Transport};
 use crate::words;
+use crate::workspaces::{self, Layout};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -139,7 +140,27 @@ impl Seen {
         Seen::of(window, &Element::default())
     }
 
+    /// One more window joins the user's on a workspace.
+    fn joining(window: &Window, workspace: i64, there: &[&Window]) -> Seen {
+        let name = format!(
+            "move {} to workspace {workspace}, where {} already {}",
+            words::in_one_line(&window.app),
+            words::in_one_line(&workspaces::apps(there)),
+            if there.len() == 1 { "is" } else { "are" },
+        );
+        Seen {
+            window: window.id,
+            handle: Handle(format!("workspace {workspace}")),
+            role: "workspace",
+            name,
+            description: String::new(),
+        }
+    }
+
     fn question(&self) -> String {
+        if self.role == "workspace" {
+            return self.name.clone();
+        }
         let name = words::in_one_line(&self.name);
         let description = words::in_one_line(&self.description);
         match (name.is_empty(), description.is_empty()) {
@@ -1026,6 +1047,19 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         }
     }
 
+    /// What the model is told about workspaces. With one app only, nothing
+    /// about any other app but how many windows share its workspace.
+    fn workspaces(&mut self) -> Option<String> {
+        let layout = Layout::read(&mut self.desktop);
+        match self.cfg.scope {
+            Scope::Screen { display } => Some(layout.summary(display)),
+            Scope::App { .. } => {
+                let window = self.window_to_move()?;
+                Some(layout.summary_for(&window))
+            }
+        }
+    }
+
     fn send_state(&mut self) -> Result<(), String> {
         let pointer = self.desktop.pointer().map(|(x, y)| Point { x, y });
         let state = ClientState {
@@ -1033,6 +1067,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             frontmost_app: self.frontmost(),
             pointer,
             drive_consent: self.cfg.drive_consent,
+            workspaces: self.workspaces(),
         };
         if self.last_state.as_ref() == Some(&state) {
             return Ok(());
@@ -1230,6 +1265,8 @@ impl<T: Transport, D: Desktop> Session<T, D> {
     fn rehearse(&mut self, c: &WireCommand, line: &Line) -> Result<Outcome, String> {
         let planned: Vec<String> = match line {
             Line::Open { name } => vec![format!("open {name:?}")],
+            Line::ShowWorkspace { at } => vec![format!("workspace {at}")],
+            Line::MoveToWorkspace { at } => vec![format!("movetoworkspace {at}")],
             line if line.element().is_some() => {
                 let (_, element) = self.current_element(c, line)?;
                 vec![format!("{} {:?}", element.role, element.name)]
@@ -1272,6 +1309,8 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         if self.cfg.mode != Mode::Drive {
             return match line {
                 Line::Open { name } => self.open_app(name),
+                Line::ShowWorkspace { at } => self.show_workspace(*at),
+                Line::MoveToWorkspace { at } => self.move_to_workspace(c, *at),
                 line if line.element().is_some() => self.act_on_element(c, line),
                 line => self.act_in_background(c, line),
             };
@@ -1281,6 +1320,8 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         let ready = turn.and_then(|()| self.take_up(c));
         let result = ready.and_then(|()| match line {
             Line::Open { name } => self.open_app(name),
+            Line::ShowWorkspace { at } => self.show_workspace(*at),
+            Line::MoveToWorkspace { at } => self.move_to_workspace(c, *at),
             line if line.element().is_some() => self.act_on_element(c, line),
             line => self.drive(c, line),
         });
@@ -1326,6 +1367,99 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             self.opened = Some((id, name.to_string()));
         }
         Ok(via("launch"))
+    }
+
+    /// Drive mode only: in Background the user's screen stays as it is.
+    fn show_workspace(&mut self, at: WorkspaceAt) -> Result<Outcome, String> {
+        if self.cfg.mode != Mode::Drive {
+            return Err("needs_drive: only Drive mode changes the workspace the user sees".into());
+        }
+        let Scope::Screen { display } = self.cfg.scope else {
+            return Err("off_target_app: with one app only, use movetoworkspace".into());
+        };
+        let n = Layout::read(&mut self.desktop).resolve(at, display, None)?;
+        self.abort.check()?;
+        self.desktop
+            .show_workspace(n)
+            .map_err(|e| format!("input_failed: {e}"))?;
+        if !self.desktop.shown_workspaces().contains(&(display, n)) {
+            return Err(format!(
+                "off_target_display: workspace {n} opened on another screen"
+            ));
+        }
+        Ok(Outcome::Done(json!({ "via": "workspace", "workspace": n })))
+    }
+
+    /// The window a workspace line moves: the one in front in Drive mode,
+    /// the one worked in otherwise. Never one outside the app picked.
+    fn window_to_move(&mut self) -> Option<Window> {
+        let first = if self.cfg.mode == Mode::Drive {
+            let active = self.desktop.active();
+            self.window(active)
+        } else {
+            self.aimed()
+        };
+        let scope = self.cfg.scope.clone();
+        let allowed = |w: &Window| scope.allows(w);
+        match first.filter(allowed) {
+            Some(window) => Some(window),
+            None => self.aimed().filter(allowed),
+        }
+    }
+
+    /// Moves one window and nothing else. Onto a workspace that has the
+    /// user's windows, which would make room for it, it asks first.
+    fn move_to_workspace(&mut self, c: &WireCommand, at: WorkspaceAt) -> Result<Outcome, String> {
+        let window = self
+            .window_to_move()
+            .ok_or("no_window: there is no window to move; open the app first")?;
+        let layout = Layout::read(&mut self.desktop);
+        let alone = layout.on(window.workspace, Some(window.id)).is_empty();
+        let n = match at {
+            WorkspaceAt::Empty if alone && window.workspace > 0 => window.workspace,
+            at => layout.resolve(at, window.display, Some(window.id))?,
+        };
+        let done = Outcome::Done(json!({ "via": "workspace", "workspace": n }));
+        if n == window.workspace {
+            self.aim_at(Some(&window));
+            return Ok(done);
+        }
+        let there = layout.on(n, Some(window.id));
+        if !there.is_empty()
+            && let Some(ask) = self.ask_to_join(c, Seen::joining(&window, n, &there))?
+        {
+            return Ok(ask);
+        }
+        self.abort.check()?;
+        let follow = self.cfg.mode == Mode::Drive;
+        self.desktop
+            .move_to_workspace(&window, n, follow)
+            .map_err(|e| format!("input_failed: {e}"))?;
+        let now = self
+            .window(Some(window.id))
+            .ok_or("stale_target: the window closed")?;
+        if now.workspace != n {
+            return Err(format!(
+                "stale_target: the window is still on workspace {}",
+                now.workspace
+            ));
+        }
+        self.aim_at(Some(&now));
+        Ok(done)
+    }
+
+    /// A yes from the user to this very step, from either side, is enough.
+    /// A yes to join other windows than are there now is not.
+    fn ask_to_join(&mut self, c: &WireCommand, about: Seen) -> Result<Option<Outcome>, String> {
+        let (agreed, replaced) = match self.approved.get(&c.cmd_id) {
+            Some(Some(seen)) => (*seen == about, *seen != about),
+            Some(None) => (true, false),
+            None => (false, false),
+        };
+        if agreed || !self.cfg.confirmations || self.all_allowed && !replaced {
+            return Ok(None);
+        }
+        self.ask_about(c, about, false).map(Some)
     }
 
     /// Element N of the table the model saw, as it is right now.

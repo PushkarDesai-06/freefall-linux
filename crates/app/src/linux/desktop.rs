@@ -585,6 +585,24 @@ impl Desktop for Linux {
         Ok(())
     }
 
+    fn shown_workspaces(&mut self) -> Vec<(u32, i64)> {
+        let shown = |m: Monitor| Some((u32::try_from(m.id).ok()?, m.active_workspace.id));
+        self.monitors().into_iter().filter_map(shown).collect()
+    }
+
+    fn show_workspace(&mut self, workspace: i64) -> Result<(), String> {
+        self.hypr.show_workspace(workspace)
+    }
+
+    fn move_to_workspace(
+        &mut self,
+        window: &Window,
+        workspace: i64,
+        follow: bool,
+    ) -> Result<(), String> {
+        self.hypr.move_to_workspace(window.id, workspace, follow)
+    }
+
     fn open(&mut self, name: &str, focus: bool) -> Result<Opened, String> {
         let target = self.apps.find(name).ok_or("open_not_found")?;
         let before = self.windows();

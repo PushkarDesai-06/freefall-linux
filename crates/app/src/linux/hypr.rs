@@ -403,6 +403,19 @@ impl Hypr {
         self.eval(&code.join(" "))
     }
 
+    pub fn show_workspace(&self, workspace: i64) -> Result<(), String> {
+        self.eval(&show_workspace_lua(workspace))
+    }
+
+    pub fn move_to_workspace(
+        &self,
+        window: WindowId,
+        workspace: i64,
+        follow: bool,
+    ) -> Result<(), String> {
+        self.eval(&move_to_workspace_lua(window, workspace, follow))
+    }
+
     pub fn launch(&self, command: &str, take_focus: bool) -> Result<(), String> {
         let rules = if take_focus {
             ""
@@ -413,9 +426,33 @@ impl Hypr {
     }
 }
 
+fn show_workspace_lua(workspace: i64) -> String {
+    format!("hl.dispatch(hl.dsp.focus({{workspace={workspace}}}))")
+}
+
+/// Only the window named by its address moves, never the one in front.
+fn move_to_workspace_lua(window: WindowId, workspace: i64, follow: bool) -> String {
+    format!(
+        "hl.dispatch(hl.dsp.window.move({{window=\"address:{:#x}\",workspace={workspace},follow={follow}}}))",
+        window.0
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_lines_name_the_window_and_the_number() {
+        assert_eq!(
+            show_workspace_lua(3),
+            "hl.dispatch(hl.dsp.focus({workspace=3}))"
+        );
+        assert_eq!(
+            move_to_workspace_lua(WindowId(0xabc_def0), 2, false),
+            "hl.dispatch(hl.dsp.window.move({window=\"address:0xabcdef0\",workspace=2,follow=false}))"
+        );
+    }
 
     #[test]
     fn lua_strings_cannot_be_broken_out_of() {

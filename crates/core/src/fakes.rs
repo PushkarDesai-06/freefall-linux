@@ -39,6 +39,8 @@ pub struct State {
     pub captures: Vec<String>,
     /// Changes the JPEG bytes, as a changed screen does.
     pub screen: u8,
+    /// The workspace display 0 shows.
+    pub shown: i64,
 }
 
 #[derive(Clone, Default)]
@@ -292,5 +294,43 @@ impl Desktop for FakeDesktop {
             self.state.borrow_mut().active = window;
         }
         Ok(Opened { window })
+    }
+    fn shown_workspaces(&mut self) -> Vec<(u32, i64)> {
+        vec![(0, self.state.borrow().shown.max(1))]
+    }
+    fn show_workspace(&mut self, workspace: i64) -> Result<(), String> {
+        self.log(format!("show workspace {workspace}"));
+        let mut s = self.state.borrow_mut();
+        s.shown = workspace;
+        for w in &mut s.windows {
+            w.visible = w.workspace == workspace;
+        }
+        Ok(())
+    }
+    fn move_to_workspace(
+        &mut self,
+        window: &Window,
+        workspace: i64,
+        follow: bool,
+    ) -> Result<(), String> {
+        let how = if follow { "" } else { " quietly" };
+        self.log(format!("move {} to workspace {workspace}{how}", window.app));
+        let moved = {
+            let mut s = self.state.borrow_mut();
+            let w = s.windows.iter_mut().find(|w| w.id == window.id);
+            w.map(|w| w.workspace = workspace).is_some()
+        };
+        if !moved {
+            return Err("stale_target: the window is gone".into());
+        }
+        if follow {
+            return self.show_workspace(workspace);
+        }
+        let mut s = self.state.borrow_mut();
+        let shown = s.shown.max(1);
+        for w in &mut s.windows {
+            w.visible = w.workspace == shown;
+        }
+        Ok(())
     }
 }

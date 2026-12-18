@@ -376,7 +376,7 @@ class Brain:
             feedback=self.feedback,
             tasks_summary=self.tasks.summary(),
             notes=self.tasks.notes(a.id if a else None),
-            hints=self.hints,
+            hints=self.hints + self.desktop_hints(),
             dry_run=self.cfg.dry_run,
             space=self.space,
             elements=table.lines(self.space) if table else None,
@@ -591,6 +591,10 @@ class Brain:
     def frontmost_app(self) -> str | None:
         """The frontmost app's name, when the client reports it (None: unknown)."""
         return None
+
+    def desktop_hints(self) -> list[str]:
+        """What the client reports about the desktop this turn, e.g. workspaces."""
+        return []
 
     def _app_check(self) -> str | None:
         """After `open "X"`: why the screen does not show X in front, or None.

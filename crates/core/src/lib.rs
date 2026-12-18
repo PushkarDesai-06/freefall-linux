@@ -15,3 +15,4 @@ pub mod session;
 pub mod takeover;
 pub mod transport;
 pub mod words;
+pub mod workspaces;

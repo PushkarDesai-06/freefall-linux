@@ -166,6 +166,7 @@ fn everything_the_app_sends_fits_the_spec() {
             frontmost_app: None,
             pointer: Some(Point { x: 1.0, y: 2.0 }),
             drive_consent: false,
+            workspaces: Some("1 (shown): Notes".into()),
         },
     );
     let element = AxElement {

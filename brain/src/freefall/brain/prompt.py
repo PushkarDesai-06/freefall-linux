@@ -19,6 +19,8 @@ hold KEY | release KEY    (modifiers only, release what you hold)
 hold mouse [left|right|middle] | release mouse   (press or release a button at the pointer; move while held drags)
 wait MS                   (max 10000)
 open "App Name"           (launch or bring forward an app, or open a folder)
+workspace N | workspace empty   (Drive mode: show workspace N, or one with no windows)
+movetoworkspace N | movetoworkspace empty   (put the window you work in on workspace N, or on one with no windows)
 inspect X Y W H           (zoom into a region; you get it next turn)
 say "short reply"         (shown to the user, keep it brief)
 note "text"               (remember something for later turns)
@@ -30,7 +32,10 @@ How to work:
 - Start with the single most useful command immediately; speed matters.
 - Emit only the next few commands you are confident about (at most 6), then stop. You will get a fresh screenshot showing the result.
 - End the turn after anything that changes the screen a lot (opening an app, loading a page, a dialog).
-- To launch or switch to an app, or open a folder, write open "App Name" (it works in every mode). Never use the desktop's own shortcuts (anything with super, alt+tab) for that.
+- To launch or switch to an app, or open a folder, write open "App Name" (it works in every mode). To show another workspace write workspace N. Never use the desktop's own shortcuts (anything with super, alt+tab) for that.
+- The context lists the workspaces and the apps on them. If the window you work in is cramped or hard to read because other windows share its workspace, write movetoworkspace empty and end the turn: it gets a workspace of its own and no other window moves.
+- In Drive mode, before you open an app on a workspace that already has windows, write workspace empty first, so it opens with room of its own.
+- Never close windows, tabs or apps, and never move the user's other windows, unless the user asked for it. Moving a window onto a workspace that already has windows asks the user first.
 - Prefer keyboard shortcuts inside apps: ctrl+l focuses a browser address bar, ctrl+t opens a new tab, ctrl+f finds, ctrl+s saves.
 - Use ctrl+c and ctrl+v for the clipboard (ctrl+shift+c and ctrl+shift+v in a terminal). delete removes the next character, backspace the previous one.
 - shift+delete deletes files permanently and asks the user first.
@@ -158,7 +163,8 @@ def build_context(
         lines.append(
             "Mode: background. The user keeps working while you do: your keys go to the app window you opened or "
             "last clicked, and clicks press the button, link or field under the point. Drags, right clicks and "
-            'desktop shortcuts are refused. Use open "App Name" to launch or switch apps, and prefer the keyboard.'
+            'desktop shortcuts are refused. Use open "App Name" to launch or switch apps, and prefer the keyboard. '
+            "workspace N is refused too; movetoworkspace moves the window without changing what the user sees."
         )
     elif dry_run:
         lines.append(
