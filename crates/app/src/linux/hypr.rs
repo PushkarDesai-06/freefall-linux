@@ -95,6 +95,10 @@ pub struct Client {
     pub title: String,
     pub pid: i64,
     pub xwayland: bool,
+    /// Every window of its group, itself too. Empty when it has none;
+    /// None when Hyprland did not say.
+    #[serde(default)]
+    pub grouped: Option<Vec<String>>,
 }
 
 impl Client {
@@ -254,6 +258,14 @@ impl Hypr {
 
     /// Every mapped window, topmost first, and whether it is showing.
     pub fn clients(&self, monitors: &[Monitor]) -> Result<Vec<(Client, bool)>, String> {
+        let mut clients = self.every_client(monitors)?;
+        clients.retain(|(c, _)| !c.hidden);
+        Ok(clients)
+    }
+
+    /// As `clients`, hidden ones too, such as the windows of a group that
+    /// are not in front: they still take up their workspace.
+    pub fn every_client(&self, monitors: &[Monitor]) -> Result<Vec<(Client, bool)>, String> {
         let clients: Vec<Client> = self.json("clients")?;
         let special = |c: &Client| {
             monitors
@@ -263,7 +275,7 @@ impl Hypr {
         let mut shown: Vec<(usize, Client, bool)> = clients
             .into_iter()
             .enumerate()
-            .filter(|(_, c)| c.mapped && !c.hidden && c.pid > 0)
+            .filter(|(_, c)| c.mapped && c.pid > 0)
             .map(|(i, c)| {
                 let showing = c.pinned || monitors.iter().any(|m| m.shows(c.workspace.id));
                 (i, c, showing)
@@ -282,6 +294,20 @@ impl Hypr {
             .into_iter()
             .map(|(_, c, showing)| (c, showing))
             .collect())
+    }
+
+    /// How many other windows share this one's group, hidden ones too.
+    pub fn grouped_with(&self, window: WindowId) -> Result<usize, String> {
+        let clients: Vec<Client> = self.json("clients")?;
+        let client = clients
+            .iter()
+            .find(|c| c.id() == Some(window))
+            .ok_or("that window is gone")?;
+        let group = client
+            .grouped
+            .as_ref()
+            .ok_or("Hyprland did not say whether that window is in a group")?;
+        Ok(group.iter().filter(|a| *a != &client.address).count())
     }
 
     fn active_client(&self) -> Option<Client> {

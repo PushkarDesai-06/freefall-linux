@@ -173,6 +173,10 @@ Before it moves a window onto a workspace that already has your windows, which w
 names the apps there. With "Whole screen", the model is told which apps are on which workspace (their names, never the
 window titles). With one app picked, it only hears how many other windows share that app's workspace.
 
+It leaves a window where it is when moving it would move other windows too, as with a window in a group. It also moves
+nothing when Hyprland does not say which windows are where. If a new workspace opens on another screen, the window goes
+back to where it was.
+
 ## What leaves your computer
 
 While it works, pictures of the screen (or of the one app you picked), the names of that app's buttons and

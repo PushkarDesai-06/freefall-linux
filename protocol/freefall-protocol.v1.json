@@ -25,7 +25,7 @@
   "x-client-errors": {
     "replan": ["stale_target", "no_element_here", "no_elements_in_app", "element_disabled", "needs_drive", "open_not_found", "off_target_app",
                "off_target_window", "off_target_element", "blocked_shortcut", "own_window", "not_editable", "off_target_display",
-               "no_window"],
+               "no_window", "grouped_window"],
     "stop": ["interrupted", "input_failed", "no_frame_mapping", "mode_unavailable", "bad_command"]
   },
   "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "window-keys", "virtual-input", "launch", "workspace", "overlay", "dry-run", "noop"],

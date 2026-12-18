@@ -415,7 +415,7 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
 
     if verb in WORKSPACE_VERBS:
         to = tokens[0].lower() if len(tokens) == 1 else None
-        if to is not None and to.isdigit() and 1 <= int(to) <= MAX_WORKSPACE:
+        if to is not None and re.fullmatch(r"[0-9]{1,3}", to) and 1 <= int(to) <= MAX_WORKSPACE:
             return Command(verb, {"to": int(to)}, raw, index)
         if to == "empty":
             return Command(verb, {"to": "empty"}, raw, index)

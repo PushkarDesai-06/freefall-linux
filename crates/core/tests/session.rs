@@ -1401,3 +1401,117 @@ fn ask_only_at_the_end_still_asks_when_the_windows_there_changed() {
         "the rest of the task does not ask"
     );
 }
+
+#[test]
+fn drive_never_moves_the_window_in_front_on_a_screen_the_model_does_not_see() {
+    let mut t = crowded(Mode::Drive, screen());
+    let mut files = window(3, 30, "Files", RECT);
+    (files.display, files.workspace) = (1, 5);
+    {
+        let mut s = t.state.borrow_mut();
+        s.windows.push(files);
+        s.active = Some(WindowId(3));
+    }
+    let _ = t.line("movetoworkspace empty");
+    assert_eq!(workspace_of(&t, 3), 5, "Files stays on the other screen");
+    assert!(!t.log().iter().any(|l| l.contains("Files")));
+}
+
+#[test]
+fn drive_never_moves_a_window_on_another_screen_even_one_it_started_with() {
+    let mut t = Test::new(Mode::Drive, screen());
+    let mut files = window(3, 30, "Files", RECT);
+    (files.display, files.workspace) = (1, 5);
+    {
+        let mut s = t.state.borrow_mut();
+        s.windows.push(files);
+        s.active = Some(WindowId(3));
+    }
+    t.session.ask("do it").unwrap();
+    t.emit(
+        "task.updated",
+        json!({"task_id": 1, "state": "active", "title": "do it"}),
+    );
+    t.pump();
+    assert_eq!(t.line("movetoworkspace 7"), err("no_window"));
+    assert_eq!(workspace_of(&t, 3), 5);
+    assert!(t.log().is_empty());
+}
+
+#[test]
+fn a_grouped_window_alone_on_its_workspace_is_not_called_moved() {
+    let mut t = crowded(Mode::Background, screen());
+    t.state.borrow_mut().windows[1].workspace = 4;
+    t.state.borrow_mut().grouped = vec![(WindowId(1), 1)];
+    assert_eq!(t.line("movetoworkspace empty"), err("grouped_window"));
+    assert!(t.log().is_empty());
+}
+
+#[test]
+fn a_window_in_a_group_stays_with_its_group() {
+    let mut t = crowded(Mode::Background, screen());
+    t.state.borrow_mut().grouped = vec![(WindowId(1), 1)];
+    assert_eq!(t.line("movetoworkspace empty"), err("grouped_window"));
+    t.state.borrow_mut().windows[1].workspace = 4;
+    assert_eq!(t.line("movetoworkspace 4"), err("grouped_window"));
+    assert!(
+        !t.seen.iter().any(|u| matches!(u, Update::Ask { .. })),
+        "nothing to ask about"
+    );
+    assert!(t.log().is_empty());
+}
+
+#[test]
+fn a_desktop_that_does_not_say_where_windows_are_moves_nothing() {
+    let mut t = crowded(Mode::Background, screen());
+    t.state.borrow_mut().windows[1].workspace = 4;
+    t.state.borrow_mut().layout_unknown = true;
+    assert_eq!(t.line("movetoworkspace 4"), err("stale_target"));
+    assert_eq!(t.line("movetoworkspace empty"), err("stale_target"));
+    assert!(t.log().is_empty());
+    assert_eq!(workspace_of(&t, 1), 1);
+}
+
+#[test]
+fn a_yes_to_join_one_mail_window_is_not_a_yes_to_join_another() {
+    let mut t = crowded(Mode::Background, screen());
+    t.state.borrow_mut().windows[1].workspace = 4;
+    t.send_line("movetoworkspace 4", None);
+    assert_eq!(t.result(), None);
+    let mut other = window(4, 21, "Mail", RECT);
+    other.workspace = 4;
+    t.state.borrow_mut().windows[1] = other;
+    t.session.answer("local-c1", true).unwrap();
+    assert_eq!(t.result(), None, "asks again");
+    assert!(t.log().is_empty());
+}
+
+#[test]
+fn a_workspace_that_opens_on_another_screen_gives_the_window_back() {
+    let mut t = crowded(Mode::Background, screen());
+    t.state.borrow_mut().new_workspaces_on = Some(1);
+    assert_eq!(t.line("movetoworkspace empty"), err("off_target_display"));
+    assert_eq!(
+        t.log(),
+        [
+            "move Notes to workspace 2 quietly",
+            "move Notes to workspace 1 quietly"
+        ]
+    );
+    assert_eq!(workspace_of(&t, 1), 1);
+    assert_eq!(t.state.borrow().windows[0].display, 0);
+}
+
+#[test]
+fn one_app_moves_the_window_it_has_left_when_the_one_worked_in_closes() {
+    let mut t = crowded(Mode::Background, notes_only());
+    {
+        let mut s = t.state.borrow_mut();
+        s.windows[0] = window(3, 10, "Notes", RECT);
+        s.active = None;
+    }
+    assert_eq!(t.line("movetoworkspace empty"), Ok("workspace".into()));
+    assert_eq!(t.log(), ["move Notes to workspace 2 quietly"]);
+    assert_eq!(workspace_of(&t, 3), 2);
+    assert_eq!(workspace_of(&t, 2), 1, "Mail is not this app's");
+}

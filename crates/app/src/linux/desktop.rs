@@ -292,6 +292,19 @@ impl Desktop for Linux {
             .collect()
     }
 
+    /// Hidden windows too, and none left out: a window that cannot be
+    /// told apart from others fails the whole answer.
+    fn every_window(&mut self) -> Result<Vec<Window>, String> {
+        let clients = self.hypr.every_client(&self.hypr.monitors()?)?;
+        clients
+            .iter()
+            .map(|(client, visible)| {
+                self.window(client, *visible)
+                    .ok_or_else(|| "could not tell which program owns a window".to_string())
+            })
+            .collect()
+    }
+
     fn active(&mut self) -> Option<WindowId> {
         self.hypr.active()
     }
@@ -585,9 +598,18 @@ impl Desktop for Linux {
         Ok(())
     }
 
-    fn shown_workspaces(&mut self) -> Vec<(u32, i64)> {
+    fn shown_workspaces(&mut self) -> Result<Vec<(u32, i64)>, String> {
         let shown = |m: Monitor| Some((u32::try_from(m.id).ok()?, m.active_workspace.id));
-        self.monitors().into_iter().filter_map(shown).collect()
+        Ok(self
+            .hypr
+            .monitors()?
+            .into_iter()
+            .filter_map(shown)
+            .collect())
+    }
+
+    fn grouped_with(&mut self, window: &Window) -> Result<usize, String> {
+        self.hypr.grouped_with(window.id)
     }
 
     fn show_workspace(&mut self, workspace: i64) -> Result<(), String> {

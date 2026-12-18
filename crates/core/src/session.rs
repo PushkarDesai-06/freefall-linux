@@ -140,8 +140,15 @@ impl Seen {
         Seen::of(window, &Element::default())
     }
 
-    /// One more window joins the user's on a workspace.
+    /// One more window joins the user's on a workspace. The handle names
+    /// each window there, so a yes to these windows is not a yes to others
+    /// of the same apps.
     fn joining(window: &Window, workspace: i64, there: &[&Window]) -> Seen {
+        let mut occupants: Vec<String> = there
+            .iter()
+            .map(|w| format!("{:x}/{}/{}", w.id.0, w.process.pid, w.process.started))
+            .collect();
+        occupants.sort_unstable();
         let name = format!(
             "move {} to workspace {workspace}, where {} already {}",
             words::in_one_line(&window.app),
@@ -150,7 +157,7 @@ impl Seen {
         );
         Seen {
             window: window.id,
-            handle: Handle(format!("workspace {workspace}")),
+            handle: Handle(format!("workspace {workspace}: {}", occupants.join(" "))),
             role: "workspace",
             name,
             description: String::new(),
@@ -1050,7 +1057,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
     /// What the model is told about workspaces. With one app only, nothing
     /// about any other app but how many windows share its workspace.
     fn workspaces(&mut self) -> Option<String> {
-        let layout = Layout::read(&mut self.desktop);
+        let layout = Layout::read(&mut self.desktop).ok()?;
         match self.cfg.scope {
             Scope::Screen { display } => Some(layout.summary(display)),
             Scope::App { .. } => {
@@ -1377,33 +1384,57 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         let Scope::Screen { display } = self.cfg.scope else {
             return Err("off_target_app: with one app only, use movetoworkspace".into());
         };
-        let n = Layout::read(&mut self.desktop).resolve(at, display, None)?;
+        let layout = Layout::read(&mut self.desktop)?;
+        let n = layout.resolve(at, display, None)?;
+        let before = layout.shown().to_vec();
         self.abort.check()?;
         self.desktop
             .show_workspace(n)
             .map_err(|e| format!("input_failed: {e}"))?;
-        if !self.desktop.shown_workspaces().contains(&(display, n)) {
-            return Err(format!(
-                "off_target_display: workspace {n} opened on another screen"
-            ));
+        let after = self
+            .desktop
+            .shown_workspaces()
+            .map_err(|e| format!("stale_target: {e}"))?;
+        if after.contains(&(display, n)) {
+            return Ok(Outcome::Done(json!({ "via": "workspace", "workspace": n })));
         }
-        Ok(Outcome::Done(json!({ "via": "workspace", "workspace": n })))
+        // A new workspace opens where the desktop likes. The screen that
+        // shows it now gets back what it showed before, and no other.
+        for (d, was) in before {
+            if d != display && was != n && after.contains(&(d, n)) {
+                let _ = self.desktop.show_workspace(was);
+            }
+        }
+        Err(format!(
+            "off_target_display: workspace {n} opened on another screen"
+        ))
     }
 
     /// The window a workspace line moves: the one in front in Drive mode,
-    /// the one worked in otherwise. Never one outside the app picked.
+    /// the one worked in otherwise. Never one outside the app picked, and in
+    /// Drive mode never one in front on a screen the model does not see.
     fn window_to_move(&mut self) -> Option<Window> {
-        let first = if self.cfg.mode == Mode::Drive {
-            let active = self.desktop.active();
-            self.window(active)
-        } else {
-            self.aimed()
-        };
         let scope = self.cfg.scope.clone();
         let allowed = |w: &Window| scope.allows(w);
-        match first.filter(allowed) {
-            Some(window) => Some(window),
-            None => self.aimed().filter(allowed),
+        let seen = |w: &Window| match scope {
+            Scope::Screen { display } => w.display == display,
+            Scope::App { .. } => true,
+        };
+        if self.cfg.mode == Mode::Drive {
+            let active = self.desktop.active();
+            let active = self.window(active).filter(allowed).filter(seen);
+            if active.is_some() {
+                return active;
+            }
+        }
+        let drive = self.cfg.mode == Mode::Drive;
+        if let Some(window) = self.aimed().filter(allowed).filter(|w| !drive || seen(w)) {
+            return Some(window);
+        }
+        match scope {
+            // The app's window that is left, as its pictures show.
+            Scope::App { .. } => self.starting_window(),
+            Scope::Screen { .. } => None,
         }
     }
 
@@ -1413,7 +1444,17 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         let window = self
             .window_to_move()
             .ok_or("no_window: there is no window to move; open the app first")?;
-        let layout = Layout::read(&mut self.desktop);
+        let grouped = self
+            .desktop
+            .grouped_with(&window)
+            .map_err(|e| format!("stale_target: {e}"))?;
+        if grouped > 0 {
+            return Err(format!(
+                "grouped_window: {} is grouped with {grouped} other window(s) that would move with it",
+                window.app
+            ));
+        }
+        let layout = Layout::read(&mut self.desktop)?;
         let alone = layout.on(window.workspace, Some(window.id)).is_empty();
         let n = match at {
             WorkspaceAt::Empty if alone && window.workspace > 0 => window.workspace,
@@ -1437,6 +1478,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             .map_err(|e| format!("input_failed: {e}"))?;
         let now = self
             .window(Some(window.id))
+            .filter(|w| w.process == window.process)
             .ok_or("stale_target: the window closed")?;
         if now.workspace != n {
             return Err(format!(
@@ -1445,7 +1487,49 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             ));
         }
         self.aim_at(Some(&now));
+        if now.display != window.display {
+            let back = self.put_back(&now, &window, &layout);
+            return Err(format!(
+                "off_target_display: workspace {n} opened on another screen{}",
+                if back {
+                    "; the window is back where it was"
+                } else {
+                    ""
+                }
+            ));
+        }
         Ok(done)
+    }
+
+    /// After a move that landed on another screen: back to where the window
+    /// was, only if nothing about it or the windows there has changed since.
+    fn put_back(&mut self, now: &Window, was: &Window, before: &Layout) -> bool {
+        let then: Vec<WindowId> = before
+            .on(was.workspace, Some(was.id))
+            .iter()
+            .map(|w| w.id)
+            .collect();
+        let Ok(layout) = Layout::read(&mut self.desktop) else {
+            return false;
+        };
+        let unchanged = layout
+            .on(was.workspace, Some(was.id))
+            .iter()
+            .all(|w| then.contains(&w.id));
+        if !unchanged
+            || self.abort.check().is_err()
+            || self.desktop.grouped_with(now) != Ok(0)
+            || self
+                .desktop
+                .move_to_workspace(now, was.workspace, false)
+                .is_err()
+        {
+            return false;
+        }
+        let back = self
+            .window(Some(was.id))
+            .filter(|w| w.process == was.process);
+        back.is_some_and(|w| w.workspace == was.workspace && w.display == was.display)
     }
 
     /// A yes from the user to this very step, from either side, is enough.

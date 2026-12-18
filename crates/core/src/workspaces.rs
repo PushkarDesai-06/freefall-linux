@@ -17,16 +17,26 @@ pub struct Layout {
 }
 
 impl Layout {
-    pub fn read(desktop: &mut impl Desktop) -> Layout {
-        Layout {
-            windows: desktop.windows(),
-            shown: desktop.shown_workspaces(),
-        }
+    /// Fails rather than guess: a workspace the desktop did not describe
+    /// is not an empty one.
+    pub fn read(desktop: &mut impl Desktop) -> Result<Layout, String> {
+        let unknown = |e: String| {
+            format!("stale_target: the desktop did not say which windows are where ({e})")
+        };
+        Ok(Layout {
+            windows: desktop.every_window().map_err(unknown)?,
+            shown: desktop.shown_workspaces().map_err(unknown)?,
+        })
     }
 
     #[cfg(test)]
     fn of(windows: Vec<Window>, shown: Vec<(u32, i64)>) -> Layout {
         Layout { windows, shown }
+    }
+
+    /// The workspace each display shows: (display, workspace).
+    pub fn shown(&self) -> &[(u32, i64)] {
+        &self.shown
     }
 
     /// The windows on a workspace, leaving out `except`.

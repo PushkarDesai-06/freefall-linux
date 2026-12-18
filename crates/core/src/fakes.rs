@@ -41,6 +41,12 @@ pub struct State {
     pub screen: u8,
     /// The workspace display 0 shows.
     pub shown: i64,
+    /// The desktop does not answer which windows are where.
+    pub layout_unknown: bool,
+    /// Windows in a group, with how many others share it.
+    pub grouped: Vec<(WindowId, usize)>,
+    /// A workspace made by a move opens on this display.
+    pub new_workspaces_on: Option<u32>,
 }
 
 #[derive(Clone, Default)]
@@ -295,8 +301,19 @@ impl Desktop for FakeDesktop {
         }
         Ok(Opened { window })
     }
-    fn shown_workspaces(&mut self) -> Vec<(u32, i64)> {
-        vec![(0, self.state.borrow().shown.max(1))]
+    fn every_window(&mut self) -> Result<Vec<Window>, String> {
+        if self.state.borrow().layout_unknown {
+            return Err("no answer".into());
+        }
+        Ok(self.windows())
+    }
+    fn shown_workspaces(&mut self) -> Result<Vec<(u32, i64)>, String> {
+        Ok(vec![(0, self.state.borrow().shown.max(1))])
+    }
+    fn grouped_with(&mut self, window: &Window) -> Result<usize, String> {
+        let s = self.state.borrow();
+        let group = s.grouped.iter().find(|(id, _)| *id == window.id);
+        Ok(group.map_or(0, |(_, others)| *others))
     }
     fn show_workspace(&mut self, workspace: i64) -> Result<(), String> {
         self.log(format!("show workspace {workspace}"));
@@ -317,8 +334,17 @@ impl Desktop for FakeDesktop {
         self.log(format!("move {} to workspace {workspace}{how}", window.app));
         let moved = {
             let mut s = self.state.borrow_mut();
+            let held = s.windows.iter().find(|w| w.workspace == workspace);
+            let display = match (held, s.new_workspaces_on) {
+                (Some(w), _) => Some(w.display),
+                (None, on) => on,
+            };
             let w = s.windows.iter_mut().find(|w| w.id == window.id);
-            w.map(|w| w.workspace = workspace).is_some()
+            w.map(|w| {
+                w.workspace = workspace;
+                w.display = display.unwrap_or(w.display);
+            })
+            .is_some()
         };
         if !moved {
             return Err("stale_target: the window is gone".into());

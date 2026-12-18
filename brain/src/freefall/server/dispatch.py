@@ -36,6 +36,7 @@ RECOVERABLE = {
     "not_editable": "that element does not take text; click the field first",
     "off_target_display": "that workspace is on another screen, or none is free; pick another number",
     "no_window": "there is no window to move; open the app first",
+    "grouped_window": "that window is grouped with other windows that would move with it; work where it is",
 }
 MAX_RECOVERIES = 4
 

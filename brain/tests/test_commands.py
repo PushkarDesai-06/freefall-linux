@@ -132,6 +132,7 @@ def test_only_modifiers_can_be_held():
 
 def test_workspace_lines_take_a_number_or_empty():
     for bad in ["workspace", "workspace 0", "workspace 101", "workspace -1", "workspace special:music",
-                "movetoworkspace next", "movetoworkspace 2 3"]:
+                "movetoworkspace next", "movetoworkspace 2 3", "workspace ²", "workspace ٣",
+                "workspace " + "9" * 5000]:
         assert isinstance(parse_line(bad), Rejected), bad
     assert parse_line("Workspace switching is slow here.") is None
