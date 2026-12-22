@@ -19,7 +19,7 @@ its brain and protocol.
 **It needs Hyprland 0.56 or newer with a Lua configuration.** On anything else, see
 [Does it work on my computer?](#does-it-work-on-my-computer) and
 [the prompt that lets a coding agent add your setup](#make-it-work-on-your-setup).
-There is no voice: you type what you want.
+Type a task or use your desktop’s dictation shortcut. See [Freefall on Omarchy](OMARCHY.md) for setup and examples.
 
 > [!WARNING]
 > This is young software that uses your real apps and accounts, and models make mistakes. Start with Dry run or
@@ -139,7 +139,14 @@ If the agent targets a spot under the panel, Freefall blocks the action and move
 | Guide | Answers, points and draws on the screen. You do the clicking. |
 | Dry run | Plans the steps and does nothing. |
 
-The second button starts at "Whole screen". Pick an app there, and Freefall may see and use only the windows of that app.
+The second button starts at "Active window". It shows the focused app when available.
+Pick a named app to include its other windows, or "Whole screen" for tasks spanning multiple apps.
+With Active window, “Open Calculator” can launch an installed app locally. “Open Calculator and type 123”
+runs the next instruction in the verified Calculator window. Without `--app`, the CLI also uses Active window.
+
+In Background, try “Move your pointer to the center of this window”, then “Click”. The orange pointer
+marks visible targets during the task. Your physical pointer stays where you left it. In Drive, real mouse
+actions share your pointer. See [how targeting works](OMARCHY.md#agent-pointer).
 
 **To stop it, press Esc twice** or press Stop. In Drive mode, moving the mouse or pressing any key
 stops it as well.
@@ -153,7 +160,7 @@ From a terminal, in the same conversation:
 
 ```sh
 freefall ask "add a guest called Ada" --app "Google Chrome"
-freefall ask "and one called Bob"
+freefall ask "and one called Bob" --app "Google Chrome"
 freefall new
 freefall ask "where do I change the theme?" --mode guide
 freefall stop
@@ -161,7 +168,8 @@ freefall stop
 
 ## Workspaces
 
-When tiling squeezes the window it works in, Freefall can give that window a workspace of its own. It moves only that
+The planner is instructed to keep your current layout unless you request a change.
+You can ask Freefall to give a window a workspace of its own. It moves only that
 window, and only to a workspace with no windows on it. Your other windows stay where they are, and nothing is closed.
 
 | | Background | Drive |
@@ -179,7 +187,7 @@ back to where it was.
 
 ## What leaves your computer
 
-While it works, pictures of the screen (or of the one app you picked), the names of that app's buttons and
+While it works, pictures of the active window, selected app or screen, the names of that app's buttons and
 fields, the names of the apps on each workspace (with "Whole screen" only), and your conversation with Freefall go to the company of the model you chose: OpenAI for Codex, Anthropic for
 Claude. Freefall asks before the first time for each. Nothing is sent while it is idle, and passwords in
 password fields are left out of the text. They can still show in a picture if the app shows them.
