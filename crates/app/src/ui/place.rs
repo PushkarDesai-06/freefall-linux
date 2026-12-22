@@ -132,6 +132,21 @@ impl Position {
         window.set_layer_shell_margin(Edge::Bottom, bottom);
     }
 
+    pub fn dock(&self, window: &gtk::Window) -> Option<(f64, f64)> {
+        let area = self.area.get()?;
+        let panel = rect(
+            self.current.get().unwrap_or_else(|| usual(area)),
+            Self::size(window),
+            area,
+        );
+        let y = if panel.y >= area.y + 62.0 {
+            panel.y - 56.0
+        } else {
+            panel.y + panel.h + 4.0
+        };
+        Some((panel.x + 16.0, y.min(area.y + area.h - 56.0)))
+    }
+
     fn begin(&self) {
         let Some(hypr) = &self.hypr else { return };
         let Some((x, y)) = hypr.cursor() else { return };

@@ -17,9 +17,46 @@ pub struct Hypr {
     socket: PathBuf,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct Workspace {
     pub id: i64,
+}
+
+// Hyprland 0.57 omits the ID of an empty special slot and of named scratchpads.
+// Use stable, negative internal IDs so distinct scratchpads never compare equal
+// to an empty slot or a numbered workspace.
+impl<'de> Deserialize<'de> for Workspace {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            id: Option<i64>,
+            #[serde(default)]
+            address: String,
+        }
+        let raw = Raw::deserialize(d)?;
+        let id = match raw.id {
+            Some(n) => n,
+            None if raw.address.is_empty() => 0,
+            None if raw.address.starts_with("special:") => {
+                use std::hash::{DefaultHasher, Hash, Hasher};
+                let mut h = DefaultHasher::new();
+                raw.address.hash(&mut h);
+                (h.finish() | 1 << 63) as i64
+            }
+            None => return Err(serde::de::Error::custom("unknown workspace")),
+        };
+        Ok(Self { id })
+    }
+}
+
+#[test]
+fn named_scratchpads_are_not_empty_monitors() {
+    let ws = |s: &str| serde_json::from_str::<Workspace>(s).unwrap().id;
+    assert_eq!(ws(r#"{"address":""}"#), 0);
+    assert_eq!(ws(r#"{"address":"16","id":16}"#), 16);
+    let a = ws(r#"{"address":"special:a"}"#);
+    assert!(a < 0);
+    assert_ne!(a, ws(r#"{"address":"special:b"}"#));
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -95,6 +132,8 @@ pub struct Client {
     pub title: String,
     pub pid: i64,
     pub xwayland: bool,
+    #[serde(default, rename = "focusHistoryID")]
+    pub history: Option<i64>,
     /// Every window of its group, itself too. Empty when it has none;
     /// None when Hyprland did not say.
     #[serde(default)]
@@ -139,6 +178,17 @@ struct Layer {
 }
 
 impl Layer {
+    // Omacast leaves a full-output surface mapped after it closes, with
+    // an empty input mask. Only its own shell can confirm it is hidden.
+    fn hidden_launcher(
+        &self,
+        overlay: bool,
+        whole: bool,
+        closed: impl FnOnce(i64) -> bool,
+    ) -> bool {
+        overlay && whole && self.namespace == "omacast" && self.pid > 0 && closed(self.pid)
+    }
+
     fn rect(&self) -> Rect {
         Rect {
             x: self.x,
@@ -192,6 +242,31 @@ pub fn lua_string(s: &str) -> String {
 }
 
 impl Hypr {
+    fn omacast_closed(&self, pid: i64) -> bool {
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe"));
+        if exe.as_deref().ok() != Some(std::path::Path::new("/usr/bin/quickshell")) {
+            return false;
+        }
+        // Ask the owner of this particular surface on every hit test, including
+        // the final check before button-down. Never cache a previous "closed".
+        let answer = std::process::Command::new("/usr/bin/timeout")
+            .args([
+                "-k",
+                "0.1s",
+                "0.4s",
+                "/usr/bin/qs",
+                "ipc",
+                "--pid",
+                &pid.to_string(),
+                "call",
+                "omacast",
+                "isOpen",
+            ])
+            .output();
+        answer.is_ok_and(|o| o.status.success() && o.stdout.trim_ascii() == b"false")
+            && self.request("/submap").is_ok_and(|s| s.trim() == "default")
+    }
+
     pub fn connect() -> Result<Hypr, String> {
         let signature = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
             .map_err(|_| "Freefall needs Hyprland, and this session is not running it")?;
@@ -314,13 +389,30 @@ impl Hypr {
         self.json("activewindow").ok()
     }
 
+    // The panel is a layer, so on some builds activewindow is temporarily
+    // empty while it owns the keyboard. Use only the latest visible client.
+    pub fn current(&self) -> Option<WindowId> {
+        self.active().or_else(|| {
+            let monitors = self.monitors().ok()?;
+            self.clients(&monitors)
+                .ok()?
+                .into_iter()
+                .filter(|(c, shown)| *shown && c.history == Some(0))
+                .find_map(|(c, _)| c.id())
+        })
+    }
+
     pub fn active(&self) -> Option<WindowId> {
         self.active_client()?.id()
     }
 
     /// The program that gets the keys right now.
-    pub fn active_process(&self) -> Option<Process> {
-        process::of(u32::try_from(self.active_client()?.pid).ok()?)
+    pub fn active_process(&self, window: Option<WindowId>) -> Option<Process> {
+        let active = self.active_client()?;
+        if window.is_some() && active.id() != window {
+            return None;
+        }
+        process::of(u32::try_from(active.pid).ok()?)
     }
 
     pub fn binds(&self) -> Result<Vec<Bind>, String> {
@@ -381,6 +473,9 @@ impl Hypr {
                     let (a, b) = (m.rect(), l.rect());
                     (a.w - b.w).abs() < 2.0 && (a.h - b.h).abs() < 2.0
                 });
+                if l.hidden_launcher(overlay, whole_screen, |pid| self.omacast_closed(pid)) {
+                    return None;
+                }
                 // Desktop shells draw their frame on a sheet that lets clicks
                 // through. On the last level, a sheet is there to be clicked.
                 Some((address, overlay || !whole_screen))
@@ -467,6 +562,19 @@ fn move_to_workspace_lua(window: WindowId, workspace: i64, follow: bool) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_confirmed_hidden_omacast_layer_is_transparent() {
+        let mut layer: Layer = serde_json::from_str(
+            r#"{"address":"0x1","x":0,"y":0,"w":1920,"h":1080,"namespace":"omacast","pid":88}"#,
+        )
+        .unwrap();
+        assert!(layer.hidden_launcher(true, true, |pid| pid == 88));
+        assert!(!layer.hidden_launcher(true, true, |_| false));
+        assert!(!layer.hidden_launcher(true, false, |_| true));
+        layer.namespace = "notification".into();
+        assert!(!layer.hidden_launcher(true, true, |_| true));
+    }
 
     #[test]
     fn workspace_lines_name_the_window_and_the_number() {

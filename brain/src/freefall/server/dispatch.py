@@ -267,6 +267,7 @@ class SessionBrain(Brain):
         for i, cmd in enumerate(commands, 1):
             t = self.clock.now()
             await self._dispatch(cmd, ActionTiming(1, i, cmd.raw, frame.t, t, t, t, t), frame)
-            if self.interrupted.is_set() or self.timings[-1].extra["verdict"] == "deny":
+            result = self.timings[-1].extra
+            if self.interrupted.is_set() or result.get("error") or result["verdict"] == "deny":
                 break
         return self.confirmed

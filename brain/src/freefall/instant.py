@@ -6,6 +6,7 @@
     zoom in | zoom out         -> press ctrl+= | press ctrl+-
     press <key chord>          -> press <chord>
     click | double click | right click   -> at the pointer
+    move the pointer to the center       -> move X Y inside the target
     type <text>                -> type "<text>"
     again | a little more      -> within 15 s of a scroll: the same scroll
                                   (a little more: half of it)
@@ -43,7 +44,21 @@ _SCROLL = re.compile(
 )
 _TAB = re.compile(r"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(next|previous|prev)\s+tab$", re.I)
 _ZOOM = re.compile(r"^zoom\s+(in|out)$", re.I)
+_BROWSERS = {
+    "brave": "brave", "brave origin": "brave", "brave-origin": "brave", "brave-browser": "brave",
+    "google chrome": "chrome", "chromium": "chromium", "firefox": "firefox",
+}
+_SITES = {"youtube": "www.youtube.com", "github": "github.com", "google": "www.google.com"}
+_VISIT = re.compile(
+    r"(?:open|visit|go to) (?:https://)?([a-z0-9-]+(?:\.[a-z0-9-]+)*)/?"
+    r"(?: in (?:(?:the|my) )?(?:current )?(?:(brave|chrome|chromium|firefox)(?: browser)?|browser|a new tab))?"
+)
 _CLICK = re.compile(r"^(double[\s-]?click|right[\s-]?click|click)(?:\s+(?:here|there|it|that))?$", re.I)
+_MOVE = re.compile(
+    r"move (?:the |your )?(?:mouse|pointer|cursor) to (?:the )?"
+    r"(center|centre|middle|(?:top|bottom)[ -](?:left|right))(?: corner)?"
+    r"(?: of (?:this|the|the current|the active) window)?"
+)
 _REPEAT = re.compile(
     r"^(?:(again|once\s+more|one\s+more\s+time|keep\s+going|keep\s+scrolling|scroll\s+more|more)"
     r"|((?:a\s+)?(?:little|tiny|bit|wee)(?:\s+bit)?\s+more))$",
@@ -89,7 +104,8 @@ def _quoted(s: str) -> str | None:
     return None
 
 
-def match(text: str, *, last_scroll: tuple[float, int, int] | None = None, now: float | None = None) -> Intent | None:
+def match(text: str, *, target_app: str | None = None,
+          last_scroll: tuple[float, int, int] | None = None, now: float | None = None) -> Intent | None:
     """The instant command `text` asks for, or None (send it to the model).
 
     `last_scroll` is (time, dx, dy) of the last scroll that ran in this
@@ -101,6 +117,18 @@ def match(text: str, *, last_scroll: tuple[float, int, int] | None = None, now: 
     if not s:
         return None
     low = s.lower()
+    if move := _MOVE.fullmatch(low):
+        place = move.group(1)
+        return Intent("move", dx=int("right" in place) - int("left" in place),
+                      dy=int("bottom" in place) - int("top" in place))
+    browser = _BROWSERS.get((target_app or "").lower())
+    if browser and (visit := _VISIT.fullmatch(low)):
+        site, requested_browser = visit.groups()
+        host = _SITES.get(site, site)
+        if (not requested_browser or requested_browser == browser) and re.fullmatch(
+            r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}", host
+        ):
+            return Intent("visit", text=f"https://{host}/")
     verb, _, rest = s.partition(" ")
     verb = verb.lower()
     rest = rest.strip()
@@ -205,6 +233,9 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
         pointer = None
     x, y = pointer if pointer is not None else (width // 2, height // 2)
     k = intent.kind
+    if k == "move":
+        # Stay just inside each edge, away from hot corners and borders.
+        return [f"move {width // 2 + intent.dx * (width * 2 // 5)} {height // 2 + intent.dy * (height * 2 // 5)}"]
     if k == "scroll":
         return [f"scroll {x} {y} {intent.dx} {intent.dy}"]
     if k == "repeat":
@@ -215,6 +246,8 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
         return ["type " + quote(intent.text)]
     if k == "open":
         return ["open " + quote(intent.text)]
+    if k == "visit":
+        return ["press ctrl+t", "wait 300", "press ctrl+l", "type " + quote(intent.text), "press return"]
     if k == "click":
         if pointer is None:
             raise InstantError("Say what to click, for example: click Save.")

@@ -7,7 +7,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
 use freefall_core::abort::{Abort, INTERRUPTED, StopReason};
-use freefall_core::desktop::{Desktop, Process, Window};
+use freefall_core::desktop::{Desktop, Process, Window, WindowId};
 use freefall_core::privacy::Scope;
 use freefall_core::protocol::{Exchange, Mode};
 use freefall_core::session::{Config, Session, Update};
@@ -32,6 +32,7 @@ pub struct OpenApp {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum OnlyApp {
+    Current(Option<(WindowId, Process)>),
     Picked(OpenApp),
     /// Typed by the user: an app's name or a window's title.
     Named(String),
@@ -40,6 +41,7 @@ pub enum OnlyApp {
 impl OnlyApp {
     pub fn name(&self) -> &str {
         match self {
+            OnlyApp::Current(_) => "the active window",
             OnlyApp::Picked(app) => &app.name,
             OnlyApp::Named(name) => name,
         }
@@ -49,6 +51,7 @@ impl OnlyApp {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Task {
     pub text: String,
+    pub resume_pointer: bool,
     /// What was asked and answered before.
     pub conversation: Vec<Exchange>,
     pub model: String,
@@ -60,6 +63,14 @@ pub struct Task {
     pub confirm_risky: bool,
     /// The user agreed to Drive mode using the mouse and keyboard.
     pub drive_consent: bool,
+}
+
+impl Task {
+    fn may_launch(&self) -> bool {
+        matches!(self.only_app, Some(OnlyApp::Current(_)))
+            && !self.model.starts_with("fake:")
+            && (self.mode == Mode::Background || (self.mode == Mode::Drive && self.drive_consent))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -91,7 +102,7 @@ pub enum Request {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Update(Update),
-    Apps(Vec<OpenApp>),
+    Apps(Vec<OpenApp>, Option<Window>),
     /// The task is over. Answer with `Handle::done`.
     Idle,
 }
@@ -200,8 +211,8 @@ impl Worker {
                     self.use_brain(&model, fast).ok();
                 }
                 Ok(Request::ListApps) => {
-                    let apps = self.open_apps();
-                    (self.emit)(Event::Apps(apps));
+                    let (apps, current) = self.open_apps();
+                    (self.emit)(Event::Apps(apps, current));
                 }
                 Ok(Request::Run {
                     task,
@@ -261,10 +272,17 @@ impl Worker {
 
     /// Runs one task to its end. True when the app is quitting.
     fn run(&mut self, task: &Task, monitor: &Monitor, inbox: &Receiver<Request>) -> bool {
-        if let Err(e) = self.begin(task, monitor) {
-            self.forward();
-            self.fail(e);
-            return false;
+        match self.begin(task, monitor) {
+            Ok(Some(summary)) => {
+                (self.emit)(Event::Update(Update::Finished { ok: true, summary }));
+                return false;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.forward();
+                self.fail(e);
+                return false;
+            }
         }
         loop {
             let Some(session) = &mut self.session else {
@@ -332,7 +350,8 @@ impl Worker {
         (self.emit)(Event::Update(Update::Finished { ok: false, summary }));
     }
 
-    fn begin(&mut self, task: &Task, monitor: &Monitor) -> Result<(), String> {
+    /// A direct launch can finish locally, before the first frame or planner call.
+    fn begin(&mut self, task: &Task, monitor: &Monitor) -> Result<Option<String>, String> {
         (self.emit)(Event::Update(Update::Status("Getting ready".into())));
         self.abort.check()?;
         if matches!(task.mode, Mode::Background | Mode::Drive) && !monitor.works() {
@@ -345,10 +364,50 @@ impl Worker {
         if matches!(task.mode, Mode::Background | Mode::Drive) && task.model == "fake:demo" {
             return Err("The Demo only plans. Pick Dry run, or a real model.".into());
         }
+        let drives = task.mode == Mode::Drive;
+        let launch = if task.may_launch() {
+            self.desktop()?.requested_app(&task.text)
+        } else {
+            None
+        };
+        let (display, scope, instruction) = if let Some(launch) = launch {
+            let name = launch.app.name.clone();
+            (self.emit)(Event::Update(Update::Status(format!("Opening {name}"))));
+            let desktop = self.desktop()?;
+            if drives {
+                desktop.drive(Some(monitor.hands()));
+                desktop.wait_for_turn()?;
+            }
+            let w = desktop.open_app(launch.app, drives)?;
+            self.abort.check()?;
+            let Some(next) = launch.then else {
+                let summary = if drives {
+                    format!("Opened {name}.")
+                } else {
+                    format!(
+                        "{name} is open on workspace {} in Background mode.",
+                        w.workspace
+                    )
+                };
+                return Ok(Some(summary));
+            };
+            // Bind the remainder to the verified window, never the old app or the full desktop.
+            (
+                w.display,
+                Scope::Window {
+                    process: w.process,
+                    name,
+                    id: w.id,
+                },
+                next,
+            )
+        } else {
+            let display = self.display()?;
+            let scope = self.scope(task.only_app.as_ref(), display)?;
+            (display, scope, task.text.clone())
+        };
         self.use_brain(&task.model, task.fast)?;
         self.abort.check()?;
-        let display = self.display()?;
-        let scope = self.scope(task.only_app.as_ref(), display)?;
         let cfg = Config {
             client: format!("freefall-linux/{}", env!("CARGO_PKG_VERSION")),
             mode: task.mode,
@@ -374,10 +433,13 @@ impl Worker {
             self.session = Some(session);
         }
         let session = self.session.as_mut().ok_or("no session")?;
-        let drives = task.mode == Mode::Drive;
+        if !task.resume_pointer {
+            session.forget_pointer();
+        }
         session.desktop.drive(drives.then(|| monitor.hands()));
         session.look_at(display);
-        session.go_on(&task.text, &task.conversation)
+        session.go_on(&instruction, &task.conversation)?;
+        Ok(None)
     }
 
     fn desktop(&mut self) -> Result<&mut Linux, String> {
@@ -423,6 +485,25 @@ impl Worker {
     fn scope(&mut self, only_app: Option<&OnlyApp>, display: u32) -> Result<Scope, String> {
         let app = match only_app {
             None => return Ok(Scope::Screen { display }),
+            Some(OnlyApp::Current(expected)) => {
+                let id = crate::linux::hypr::Hypr::connect()?
+                    .current()
+                    .ok_or("Focus a window and try again. No screen was shared.")?;
+                let window = self
+                    .desktop()?
+                    .windows()
+                    .into_iter()
+                    .find(|w| w.id == id && w.visible)
+                    .ok_or("The active window is gone. No screen was shared.")?;
+                if expected.is_some_and(|seen| seen != (window.id, window.process)) {
+                    return Err("Focus changed. Check the active window and try again. No screen was shared.".into());
+                }
+                return Ok(Scope::Window {
+                    process: window.process,
+                    name: window.app,
+                    id,
+                });
+            }
             Some(OnlyApp::Picked(app)) => {
                 if !self.desktop()?.running(app.process) {
                     return Err(format!("{} was closed. Pick it again.", app.name));
@@ -437,9 +518,13 @@ impl Worker {
         })
     }
 
-    fn open_apps(&mut self) -> Vec<OpenApp> {
+    fn open_apps(&mut self) -> (Vec<OpenApp>, Option<Window>) {
         let windows = self.desktop().map(|d| d.windows()).unwrap_or_default();
-        tell_apart(&windows)
+        let current = crate::linux::hypr::Hypr::connect()
+            .ok()
+            .and_then(|h| h.current())
+            .and_then(|id| windows.iter().find(|w| w.id == id && w.visible).cloned());
+        (tell_apart(&windows), current)
     }
 }
 
@@ -506,6 +591,7 @@ fn tell_apart(windows: &[Window]) -> Vec<OpenApp> {
 fn fits(have: &Config, want: &Config) -> bool {
     let same_scope = match (&have.scope, &want.scope) {
         (Scope::Screen { .. }, Scope::Screen { .. }) => true,
+        (Scope::Window { .. }, Scope::Window { .. }) => have.scope == want.scope,
         (Scope::App { process: a, .. }, Scope::App { process: b, .. }) => a == b,
         _ => false,
     };
@@ -531,6 +617,33 @@ mod tests {
             visible: true,
             workspace: 1,
         }
+    }
+
+    #[test]
+    fn launch_never_overrides_a_picked_app_or_nonacting_mode() {
+        let mut task = Task {
+            resume_pointer: false,
+            text: "Open Blender".into(),
+            conversation: vec![],
+            model: "codex:".into(),
+            fast: None,
+            mode: Mode::Background,
+            only_app: Some(OnlyApp::Current(None)),
+            confirm_risky: true,
+            drive_consent: false,
+        };
+        assert!(task.may_launch());
+        for mode in [Mode::DryRun, Mode::Guide, Mode::Drive] {
+            task.mode = mode;
+            assert!(!task.may_launch());
+        }
+        task.drive_consent = true;
+        assert!(task.may_launch());
+        task.only_app = Some(OnlyApp::Named("Foot".into()));
+        assert!(!task.may_launch());
+        task.only_app = Some(OnlyApp::Current(None));
+        task.model = "fake:demo".into();
+        assert!(!task.may_launch());
     }
 
     #[test]

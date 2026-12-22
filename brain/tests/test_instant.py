@@ -16,6 +16,29 @@ from support import ack, client, frame, next_command, send, until
 
 
 # ------------------------------------------------------------------ grammar
+def test_move_pointer_has_no_click_or_keyboard_events():
+    for text, expected in [
+        ("Move your pointer to the center of this window.", "move 500 300"),
+        ("Move the mouse to the top right", "move 900 60"),
+        ("Move cursor to bottom-left corner", "move 100 540"),
+    ]:
+        assert instant.plan(instant.match(text), 1000, 600, (2, 5)) == [expected]
+    assert instant.match("move the mouse to the center and click") is None
+
+
+def test_browser_visit_uses_the_existing_window():
+    request = "Open YouTube in the current Brave browser."
+    intent = instant.match(request, target_app="Brave Origin")
+    assert instant.plan(intent, 1024, 768) == [
+        "press ctrl+t", "wait 300", "press ctrl+l", 'type "https://www.youtube.com/"', "press return",
+    ]
+    for name in ("Foot", "Firefox", "brave-chatgpt.com__-Default", None):
+        assert instant.match(request, target_app=name) is None
+    assert instant.match("open example.org", target_app="Firefox").kind == "visit"
+    for task in ("open youtube and post", "open https://name@example.org", "open javascript:alert(1)"):
+        assert instant.match(task, target_app="Brave Origin") is None
+
+
 @pytest.mark.parametrize(
     "text, kind, extra",
     [
@@ -137,6 +160,20 @@ def no_model(monkeypatch):
         raise AssertionError("a model was built")
 
     monkeypatch.setattr("freefall.server.session.get_provider", build)
+
+
+def test_browser_drive_stops_before_typing_if_new_tab_fails(no_model):
+    async def run():
+        async with client("drive", drive_consent=True, target_app="Brave Origin") as (ws, session):
+            await send(ws, "input.text.append", text="Open YouTube in the current Brave browser.")
+            command = await next_command(ws)
+            assert command["line"] == "press ctrl+t"
+            await ack(ws, command, error="off_target_window")
+            await ws.send(frame(18))  # the desktop refresh after a rejected action
+            await until(ws, "error", code="instant")
+            await asyncio.wait_for(session.job, 1)
+
+    asyncio.run(run())
 
 
 def test_scroll_runs_fast_and_without_a_model(no_model):

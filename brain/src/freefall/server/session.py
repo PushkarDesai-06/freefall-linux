@@ -304,7 +304,8 @@ class Session:
             raise DryRunOnly()  # also for instant commands
         # Instant commands ("scroll down", "next tab", ...) run without a
         # model. A task started again from the list is always planned.
-        intent = instant.match(text, last_scroll=self.last_scroll, now=self.clock.now()) if key is None else None
+        intent = instant.match(text, target_app=self.target_app, last_scroll=self.last_scroll,
+                               now=self.clock.now()) if key is None else None
         # A scripted planner replays fixed clicks and keys without looking at
         # the screen: never let them reach a real app.
         if intent is None and scripted(self.cfg.provider) and not self.scripted_ok(self.mode):

@@ -63,12 +63,12 @@ pub const MODES: [(Mode, &str, &str); 4] = [
     (
         Mode::Background,
         "Background",
-        "Works in your apps while you keep the mouse",
+        "Separate Freefall pointer. You keep your mouse.",
     ),
     (
         Mode::Drive,
         "Drive",
-        "Uses your mouse and keyboard; touch either to take over",
+        "Shares your mouse and keyboard. Touch either to take over.",
     ),
     (Mode::Guide, "Guide", "Points and explains, never acts"),
     (Mode::DryRun, "Dry run", "Plans the steps, does nothing"),

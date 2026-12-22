@@ -7,19 +7,36 @@ use crate::protocol::AxElement;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Scope {
-    Screen { display: u32 },
-    App { process: Process, name: String },
+    Screen {
+        display: u32,
+    },
+    App {
+        process: Process,
+        name: String,
+    },
+    Window {
+        process: Process,
+        name: String,
+        id: WindowId,
+    },
 }
 
 impl Scope {
     pub fn app(&self) -> Option<(Process, &str)> {
         match self {
-            Scope::App { process, name } => Some((*process, name)),
+            Scope::App { process, name } | Scope::Window { process, name, .. } => {
+                Some((*process, name))
+            }
             Scope::Screen { .. } => None,
         }
     }
 
     pub fn allows(&self, window: &Window) -> bool {
+        if let Scope::Window { id, .. } = self
+            && *id != window.id
+        {
+            return false;
+        }
         self.app()
             .is_none_or(|(process, _)| window.process == process)
     }

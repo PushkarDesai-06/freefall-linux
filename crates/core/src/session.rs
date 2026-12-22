@@ -226,6 +226,8 @@ pub struct Session<T: Transport, D: Desktop> {
     table_serial: u32,
     last_table: Option<Instant>,
     last_state: Option<ClientState>,
+    /// The independent pointer is valid only for the same window and layout.
+    background_pointer: Option<(Point, WindowId, Process, Rect, i64)>,
     running: bool,
     /// Stopped, and the brain has not said so yet: its commands are old.
     settling: bool,
@@ -281,6 +283,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             table_serial: 0,
             last_table: None,
             last_state: None,
+            background_pointer: None,
             running: false,
             settling: false,
             task: None,
@@ -440,6 +443,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             .filter(allowed)
             .find(|w| Some(w.id) == active);
         let fallback = || match &self.cfg.scope {
+            Scope::Window { .. } => windows.iter().find(allowed).cloned(),
             Scope::App { process, .. } => {
                 let (group, _) = privacy::app_windows(&windows, *process, None)?;
                 group.into_iter().next()
@@ -869,6 +873,22 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             windows.iter().filter(aimed).find(|w| !w.visible)
         };
         let (frame, mapping, display) = match &self.cfg.scope {
+            Scope::Window { process, name, .. } => {
+                let w = windows
+                    .iter()
+                    .find(|w| self.cfg.scope.allows(w))
+                    .ok_or_else(|| format!("The selected {name} window closed"))?;
+                if !self.desktop.running(*process) {
+                    return Err(format!("{name} was closed"));
+                }
+                let frame = self
+                    .desktop
+                    .capture_windows(std::slice::from_ref(w), w.rect)?;
+                if !self.desktop.running(*process) {
+                    return Err(format!("{name} was closed"));
+                }
+                (frame, Some((vec![(w.id, w.rect)], w.rect)), w.display)
+            }
             Scope::App { process, name } => {
                 if !self.desktop.running(*process) {
                     return Err(format!("{name} was closed"));
@@ -1060,15 +1080,36 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         let layout = Layout::read(&mut self.desktop).ok()?;
         match self.cfg.scope {
             Scope::Screen { display } => Some(layout.summary(display)),
-            Scope::App { .. } => {
+            Scope::Window { .. } | Scope::App { .. } => {
                 let window = self.window_to_move()?;
                 Some(layout.summary_for(&window))
             }
         }
     }
 
+    pub fn forget_pointer(&mut self) {
+        self.background_pointer = None;
+    }
+
+    fn background_position(&mut self) -> Option<Point> {
+        let (point, id, process, rect, workspace) = self.background_pointer?;
+        let valid = self.window(Some(id)).is_some_and(|w| {
+            self.cfg.scope.allows(&w)
+                && w.visible
+                && (w.process, w.rect, w.workspace) == (process, rect, workspace)
+        });
+        if !valid {
+            self.forget_pointer();
+        }
+        valid.then_some(point)
+    }
+
     fn send_state(&mut self) -> Result<(), String> {
-        let pointer = self.desktop.pointer().map(|(x, y)| Point { x, y });
+        let pointer = if self.cfg.mode == Mode::Background {
+            self.background_position()
+        } else {
+            self.desktop.pointer().map(|(x, y)| Point { x, y })
+        };
         let state = ClientState {
             held: self.desktop.held(),
             frontmost_app: self.frontmost(),
@@ -1281,7 +1322,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             line => {
                 let mapping = self.mapping(c)?;
                 let events = plan::plan(line, &mapping)?;
-                self.show_agent(line, &mapping);
+                self.show_agent(line, &mapping)?;
                 events.iter().map(ToString::to_string).collect()
             }
         };
@@ -1290,26 +1331,29 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         ))
     }
 
-    fn show_agent(&mut self, line: &Line, mapping: &Mapping) {
+    fn show_agent(&mut self, line: &Line, mapping: &Mapping) -> Result<(), String> {
         let (Line::Move { x, y }
         | Line::Click { x, y, .. }
         | Line::Scroll { x, y, .. }
-        | Line::Drag { x1: x, y1: y, .. }) = line
+        | Line::Drag { x2: x, y2: y, .. }) = line
         else {
-            return;
+            return Ok(());
         };
-        if let Ok((x, y)) = mapping.to_desktop(*x, *y) {
-            self.mark(x, y);
-        }
+        let (x, y) = mapping.to_desktop(*x, *y)?;
+        self.mark(x, y, mapping.window_at(x, y).map(|(id, _)| id))
     }
 
-    /// Show where the agent acts. Drive mode needs no marker: the pointer is there.
-    fn mark(&mut self, x: f64, y: f64) {
-        if self.cfg.mode != Mode::Drive {
-            let until = Instant::now() + MARKER;
+    fn mark(&mut self, x: f64, y: f64, window: Option<WindowId>) -> Result<(), String> {
+        let drawn = self.desktop.indicate(x, y, window)?;
+        self.abort.check()?;
+        let until = Instant::now() + MARKER;
+        if !drawn {
             self.updates.push(Update::Agent { x, y, until });
+        }
+        if matches!(self.cfg.scope, Scope::Screen { .. }) {
             self.quiet_until = until + Duration::from_millis(60);
         }
+        Ok(())
     }
 
     fn act(&mut self, c: &WireCommand, line: &Line) -> Result<Outcome, String> {
@@ -1357,7 +1401,12 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             if !same_name(name, target) {
                 return Err("off_target_app".into());
             }
-            let windows = self.desktop.windows();
+            let windows: Vec<_> = self
+                .desktop
+                .windows()
+                .into_iter()
+                .filter(|w| self.cfg.scope.allows(w))
+                .collect();
             let aim = self.aim.map(|(id, _)| id);
             let (group, _) =
                 privacy::app_windows(&windows, process, aim).ok_or("open_not_found")?;
@@ -1418,7 +1467,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         let allowed = |w: &Window| scope.allows(w);
         let seen = |w: &Window| match scope {
             Scope::Screen { display } => w.display == display,
-            Scope::App { .. } => true,
+            Scope::Window { .. } | Scope::App { .. } => true,
         };
         if self.cfg.mode == Mode::Drive {
             let active = self.desktop.active();
@@ -1436,7 +1485,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         }
         match scope {
             // The app's window that is left, as its pictures show.
-            Scope::App { .. } => self.starting_window(),
+            Scope::Window { .. } | Scope::App { .. } => self.starting_window(),
             Scope::Screen { .. } => None,
         }
     }
@@ -1613,7 +1662,7 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         {
             return Ok(ask);
         }
-        self.use_element(&window, &element, &action)
+        self.use_element(&window, &element, &action, None)
     }
 
     fn use_element(
@@ -1621,13 +1670,50 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         window: &Window,
         element: &Element,
         action: &ElementAction,
+        requested: Option<(f64, f64)>,
     ) -> Result<Outcome, String> {
         if !element.enabled && *action != ElementAction::Focus {
             return Err("element_disabled".into());
         }
         let r = element.rect;
-        self.mark(r.x + r.w / 2.0, r.y + r.h / 2.0);
-        let how = self.desktop.act(window, element, action)?;
+        // Preserve a pixel request. For a numbered control, aim at the
+        // center of the part of the live control inside this window.
+        let left = r.x.max(window.rect.x);
+        let top = r.y.max(window.rect.y);
+        let right = (r.x + r.w).min(window.rect.x + window.rect.w);
+        let bottom = (r.y + r.h).min(window.rect.y + window.rect.h);
+        let (x, y) = requested.unwrap_or(((left + right) / 2., (top + bottom) / 2.));
+        if !r.contains(x, y) || !window.rect.contains(x, y) {
+            return Err("stale_target: the control is outside the window".into());
+        }
+        if window.visible {
+            self.mark(x, y, Some(window.id))?;
+        }
+        let current = self.window(Some(window.id)).ok_or("stale_target")?;
+        if current.process != window.process
+            || current.rect != window.rect
+            || current.workspace != window.workspace
+        {
+            return Err("stale_target: the window moved".into());
+        }
+        let now = if requested.is_some() {
+            self.desktop.element_at(&current, x, y)?
+        } else {
+            self.desktop.reread(&current, &element.handle)?
+        }
+        .ok_or("stale_target")?;
+        if now.handle != element.handle
+            || now.name != element.name
+            || now.role != element.role
+            || now.description != element.description
+            || now.secret != element.secret
+            || now.enabled != element.enabled
+            || now.rect != r
+        {
+            return Err("stale_target: the control changed".into());
+        }
+        self.abort.check()?;
+        let how = self.desktop.act(&current, &now, action)?;
         self.aim_at(Some(window));
         let has_focus = *action != ElementAction::Press;
         self.focus = has_focus.then(|| (window.id, element.handle.clone()));
@@ -1706,14 +1792,23 @@ impl<T: Transport, D: Desktop> Session<T, D> {
     }
 
     fn act_in_background(&mut self, c: &WireCommand, line: &Line) -> Result<Outcome, String> {
+        self.forget_pointer();
         match line {
             Line::Move { x, y } => {
                 let mapping = self.mapping(c)?;
+                let (px, py) = self.locate(&mapping, *x, *y)?;
                 if mapping.windows.is_none() {
-                    let (x, y) = self.locate(&mapping, *x, *y)?;
-                    self.not_behind_the_panel(x, y)?;
+                    self.not_behind_the_panel(px, py)?;
                 }
-                self.show_agent(line, &mapping);
+                if let Some((id, _)) = mapping.window_at(px, py)
+                    && let Some(w) = self.window(Some(id))
+                    && w.visible
+                    && self.cfg.scope.allows(&w)
+                {
+                    self.background_pointer =
+                        Some((Point { x: px, y: py }, id, w.process, w.rect, w.workspace));
+                }
+                self.show_agent(line, &mapping)?;
                 Ok(via("overlay"))
             }
             Line::Click {
@@ -1729,18 +1824,23 @@ impl<T: Transport, D: Desktop> Session<T, D> {
                     return Err(self.nothing_at(&window));
                 };
                 if element.secret || element.role == "field" {
-                    return self.use_element(&window, &element, &ElementAction::Focus);
+                    return self.use_element(
+                        &window,
+                        &element,
+                        &ElementAction::Focus,
+                        Some((x, y)),
+                    );
                 }
                 if let Some(ask) = self.ask_first(c, &window, &element)? {
                     return Ok(ask);
                 }
-                self.use_element(&window, &element, &ElementAction::Press)
+                self.use_element(&window, &element, &ElementAction::Press, Some((x, y)))
             }
             Line::Scroll { x, y, dx, dy } => {
                 let mapping = self.mapping(c)?;
                 let (x, y) = self.locate(&mapping, *x, *y)?;
                 let window = self.target_window(&mapping, x, y)?;
-                self.show_agent(line, &mapping);
+                self.show_agent(line, &mapping)?;
                 let (key, amount, page) = match (dx.abs() > dy.abs(), *dx, *dy) {
                     (true, dx, _) => (
                         if dx > 0 { "right" } else { "left" },
@@ -1876,6 +1976,10 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         }
         let mut spots = spots.into_iter();
         let mut guard = Guard {
+            typing_window: match self.cfg.scope {
+                Scope::Window { id, .. } => Some(id),
+                _ => None,
+            },
             aimed_at: spots.next(),
             let_go: match spots.next() {
                 Some((x, y, spot)) => LetGo::Over(x, y, spot),
@@ -1927,8 +2031,16 @@ impl<T: Transport, D: Desktop> Session<T, D> {
             }
             _ => {}
         }
-        self.show_agent(line, &mapping);
+        if let Some((x, y, spot)) = &guard.aimed_at {
+            self.mark(*x, *y, spot.window.map(|(id, _)| id))?;
+            if self.drive_target(*x, *y)? != *spot {
+                return Err("stale_target: the window changed".into());
+            }
+        }
         let how = self.desktop.post(&events, &guard)?;
+        if matches!(line, Line::Drag { .. }) {
+            self.show_agent(line, &mapping)?;
+        }
         match line {
             Line::Press { keys } => self.keys_went_out(keys),
             Line::Click { .. } => (self.focus, self.tabbed) = (None, false),
@@ -2048,6 +2160,11 @@ impl<T: Transport, D: Desktop> Session<T, D> {
         let spot = self.desktop.spot(x, y)?;
         if let Some((process, _)) = self.cfg.scope.app()
             && (spot.covered || spot.window.is_none_or(|(_, owner)| owner != process))
+        {
+            return Err("off_target_window".into());
+        }
+        if let Scope::Window { id, .. } = self.cfg.scope
+            && spot.window.map(|(w, _)| w) != Some(id)
         {
             return Err("off_target_window".into());
         }
