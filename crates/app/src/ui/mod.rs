@@ -15,6 +15,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use freefall_core::conversation::Conversation;
+use freefall_core::desktop::Window;
 use freefall_core::protocol::Mode;
 use freefall_core::session::Update;
 use freefall_core::words;
@@ -64,6 +65,31 @@ pub fn on_ui(f: impl FnOnce(&Rc<Ui>) + Send + 'static) {
     });
 }
 
+pub(crate) fn no_target() {
+    on_ui(|ui| ui.overlay.hide_agent());
+}
+
+/// Wait for a frame with the tip on the destination. A busy or closed UI
+/// must never allow a delayed click without a marker.
+pub(crate) fn indicate(x: f64, y: f64, abort: &freefall_core::abort::Abort) -> Result<(), String> {
+    let (ready, drawn) = std::sync::mpsc::channel();
+    on_ui(move |ui| {
+        if ui.worker.busy() && !ui.over.get() {
+            ui.overlay.indicate(x, y, ready);
+        }
+    });
+    let start = Instant::now();
+    loop {
+        abort.check()?;
+        match drawn.recv_timeout(Duration::from_millis(16)) {
+            Ok(()) => return abort.sleep(Duration::from_millis(220)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                if start.elapsed() < Duration::from_millis(1500) => {}
+            _ => return Err("input_failed: Freefall could not show the target".into()),
+        }
+    }
+}
+
 /// One `freefall ask` or one request typed in the panel.
 #[derive(Clone)]
 struct Wanted {
@@ -89,9 +115,12 @@ pub struct Ui {
     /// The only app the agent may see. It stays when that app is gone: falling
     /// back to the whole screen would show more than the user chose.
     only_app: RefCell<Option<OpenApp>>,
+    current_window: Cell<bool>,
+    preview: RefCell<Option<Window>>,
     conversation: RefCell<Conversation>,
     codex: RefCell<CodexList>,
     overlay: Overlay,
+    pointing: Cell<bool>,
     window: gtk::Window,
     position: place::Position,
     card: gtk::Box,
@@ -215,7 +244,7 @@ fn app_picture(name: &str) -> Picture {
         .map_or(Picture::Own(Icon::Window), Picture::App)
 }
 
-fn suggestions(mode: Mode) -> [(Icon, &'static str); ROWS] {
+fn suggestions(mode: Mode, active: Option<&str>) -> [(Icon, &'static str); ROWS] {
     match mode {
         Mode::Guide => [
             (Icon::Screen, "Explain what I am looking at"),
@@ -224,7 +253,13 @@ fn suggestions(mode: Mode) -> [(Icon, &'static str); ROWS] {
         ],
         _ => [
             (Icon::Screen, "Explain what I am looking at"),
-            (Icon::Folder, "Open my Downloads folder"),
+            match active {
+                Some("Brave Origin" | "Brave" | "brave-origin" | "brave-browser") => {
+                    (Icon::Window, "Open YouTube in the current Brave browser")
+                }
+                Some(_) => (Icon::Window, "Open Blender"),
+                None => (Icon::Folder, "Open my Downloads folder"),
+            },
             (
                 Icon::Pencil,
                 "Write a reply to this message, but do not send it",
@@ -339,10 +374,48 @@ impl Footer {
     }
 }
 
+// Accept only the six-digit palette values, never arbitrary CSS from a theme.
+fn omarchy_style() -> String {
+    let mut style = include_str!("style.css").to_owned();
+    let path = glib::home_dir().join(".local/state/omarchy/current/theme/colors.toml");
+    let Ok(colors) = std::fs::read_to_string(path) else {
+        return style;
+    };
+    let palette = |name: &str| {
+        colors.lines().find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            let value = value.trim().trim_matches('"');
+            (key.trim() == name
+                && value.len() == 7
+                && value.starts_with('#')
+                && value[1..].bytes().all(|b| b.is_ascii_hexdigit()))
+            .then_some(value)
+        })
+    };
+    for (old, key) in [
+        ("#14161B", "background"),
+        ("#1E2128", "lighter_background"),
+        ("#2A2E37", "selection"),
+        ("#F2F3F5", "foreground"),
+        ("#A3A9B5", "dark_foreground"),
+        ("#FF7246", "accent"),
+        ("#5E9BFF", "accent"),
+        ("#383D49", "selection"),
+        ("#FF8A63", "blue"),
+        ("#8A909D", "dark_foreground"),
+        ("#C9CDD6", "foreground"),
+    ] {
+        if let Some(color) = palette(key) {
+            style = style.replace(old, color);
+        }
+    }
+    style
+}
+
 impl Ui {
     pub fn build(worker: Handle, settings: Settings) -> Rc<Ui> {
         let css = gtk::CssProvider::new();
-        css.load_from_data(include_bytes!("style.css"))
+        css.load_from_data(omarchy_style().as_bytes())
             .expect("our own style sheet");
         if let Some(screen) = gdk::Screen::default() {
             gtk::StyleContext::add_provider_for_screen(
@@ -376,9 +449,12 @@ impl Ui {
             waiting: Cell::default(),
             open_apps: RefCell::default(),
             only_app: RefCell::default(),
+            current_window: Cell::new(true),
+            preview: RefCell::default(),
             conversation: RefCell::default(),
             codex: RefCell::default(),
             overlay: Overlay::new(),
+            pointing: Cell::default(),
             window,
             card: column(0),
             bar: Bar::new(),
@@ -478,6 +554,8 @@ impl Ui {
             .set_size_request(if only_bar { BAR_WIDTH } else { WIDTH }, -1);
         self.composer.set_placeholder(if talked {
             "Reply, or ask for something else"
+        } else if std::path::Path::new("/usr/share/omarchy").is_dir() {
+            "Type a task or hold F9 to dictate"
         } else {
             "Ask for anything on this computer"
         });
@@ -501,7 +579,12 @@ impl Ui {
         self.welcome.add(&hello);
         let recent = self.composer.recent(ROWS).into_iter();
         let recent = recent.map(|text| (Icon::Clock, text));
-        let ideas = suggestions(self.settings.borrow().mode).into_iter();
+        let preview = self.preview.borrow();
+        let active = self
+            .current_window
+            .get()
+            .then(|| preview.as_ref().map_or("", |w| w.app.as_str()));
+        let ideas = suggestions(self.settings.borrow().mode, active).into_iter();
         let ideas = ideas.map(|(icon, text)| (icon, text.to_string()));
         for (which, text) in recent.chain(ideas).take(ROWS) {
             let line = row(10);
@@ -525,6 +608,7 @@ impl Ui {
     }
 
     fn start_new_chat(self: &Rc<Self>) {
+        self.pointing.set(false);
         self.conversation.borrow_mut().clear();
         self.thread.clear();
         if !self.worker.busy() {
@@ -694,7 +778,8 @@ impl Ui {
         let only = self.only_app.borrow().clone();
         let open = self.open_apps.borrow();
         let item = |app: Option<&OpenApp>, about: &str| {
-            let chosen = app.map(|a| a.process) == only.as_ref().map(|a| a.process);
+            let chosen = !self.current_window.get()
+                && app.map(|a| a.process) == only.as_ref().map(|a| a.process);
             let app = app.cloned();
             Item {
                 picture: Some(match &app {
@@ -706,7 +791,10 @@ impl Ui {
                     .map_or("Whole screen".into(), |a| a.name.clone()),
                 about: about.into(),
                 chosen,
-                choose: self.choice(move |ui| *ui.only_app.borrow_mut() = app.clone()),
+                choose: self.choice(move |ui| {
+                    ui.current_window.set(false);
+                    *ui.only_app.borrow_mut() = app.clone();
+                }),
             }
         };
         let mut apps: Vec<Item> = open.iter().map(|app| item(Some(app), "")).collect();
@@ -718,7 +806,19 @@ impl Ui {
         vec![
             Section {
                 heading: "What it may see and use",
-                items: vec![item(None, "Every app on it")],
+                items: vec![
+                    Item {
+                        picture: Some(Picture::Own(Icon::Screen)),
+                        name: "Active window".into(),
+                        about: "Use the focused window or open a named app".into(),
+                        chosen: self.current_window.get(),
+                        choose: self.choice(|ui| {
+                            ui.current_window.set(true);
+                            ui.only_app.borrow_mut().take();
+                        }),
+                    },
+                    item(None, "Every app on it"),
+                ],
                 ..Default::default()
             },
             Section {
@@ -791,7 +891,12 @@ impl Ui {
         });
     }
 
-    fn apps_found(self: &Rc<Self>, open: Vec<OpenApp>) {
+    fn apps_found(self: &Rc<Self>, open: Vec<OpenApp>, current: Option<Window>) {
+        *self.preview.borrow_mut() = current;
+        self.name_chips();
+        if self.thread.is_empty() {
+            self.greet();
+        }
         *self.open_apps.borrow_mut() = open;
         if self.menu.open() == Some(Which::Sight) {
             self.fill_menu();
@@ -808,6 +913,13 @@ impl Ui {
         let only = self.only_app.borrow();
         match &*only {
             Some(app) => self.sight.set(&app_picture(&app.name), &app.name),
+            None if self.current_window.get() => {
+                let preview = self.preview.borrow();
+                let name = preview
+                    .as_ref()
+                    .map_or_else(|| "Active window".into(), |w| format!("Active · {}", w.app));
+                self.sight.set(&Picture::Own(Icon::Window), &name)
+            }
             None => self.sight.set(&Picture::Own(Icon::Screen), "Whole screen"),
         }
         let model = settings.model_label(&self.codex.borrow());
@@ -817,6 +929,12 @@ impl Ui {
             (Some(who), Some(app)) => {
                 let who = words::capitalized(&who);
                 format!("{who} sees {} while Freefall works", app.name)
+            }
+            (Some(who), None) if self.current_window.get() => {
+                format!(
+                    "{} sees the active window while Freefall works",
+                    words::capitalized(&who)
+                )
             }
             (Some(who), None) => {
                 let who = words::capitalized(&who);
@@ -871,6 +989,13 @@ impl Ui {
     }
 
     pub fn show(self: &Rc<Self>) {
+        if !self.worker.busy() {
+            self.preview.borrow_mut().take();
+            self.name_chips();
+            if self.thread.is_empty() {
+                self.greet();
+            }
+        }
         self.set_collapsed(self.worker.busy());
         self.appear();
         if !self.worker.busy() {
@@ -896,6 +1021,7 @@ impl Ui {
             self.forget_waiting();
             self.close_menu();
             self.window.hide();
+            self.pointing.set(false);
             self.overlay.clear();
         }
     }
@@ -926,6 +1052,7 @@ impl Ui {
 
     fn stop(&self) {
         self.worker.stop();
+        self.overlay.end_task();
         if self.worker.busy() {
             self.set_status("Stopping");
         } else {
@@ -957,7 +1084,13 @@ impl Ui {
             text,
             mode: settings.mode,
             model: settings.model.clone(),
-            only_app: self.only_app.borrow().clone().map(OnlyApp::Picked),
+            only_app: if self.current_window.get() {
+                Some(OnlyApp::Current(
+                    self.preview.borrow().as_ref().map(|w| (w.id, w.process)),
+                ))
+            } else {
+                self.only_app.borrow().clone().map(OnlyApp::Picked)
+            },
         };
         drop(settings);
         self.submit(wanted, None);
@@ -1056,7 +1189,9 @@ impl Ui {
 
     fn start(self: &Rc<Self>, wanted: Wanted, caller: Option<Answer>) {
         let again = wanted.clone();
+        let window_scoped = wanted.only_app.is_some();
         let task = Task {
+            resume_pointer: self.pointing.replace(false),
             text: wanted.text.clone(),
             conversation: self.conversation.borrow().past().to_vec(),
             fast: self
@@ -1070,7 +1205,6 @@ impl Ui {
             drive_consent: wanted.mode == Mode::Drive && self.settings.borrow().drive_allowed,
         };
         self.close_question();
-        self.overlay.clear();
         if !self.worker.run_after(task, HAND_OVER) {
             if let Some(caller) = caller {
                 caller.send(Reply::Done {
@@ -1101,6 +1235,8 @@ impl Ui {
         self.bar.show_watching(false);
         self.set_collapsed(true);
         self.appear();
+        self.overlay
+            .begin(self.position.dock(&self.window), window_scoped);
     }
 
     fn show_time(self: &Rc<Self>) {
@@ -1155,7 +1291,7 @@ impl Ui {
                     text,
                     mode: mode.unwrap_or(settings.mode),
                     model: model.unwrap_or_else(|| settings.model.clone()),
-                    only_app: app.map(OnlyApp::Named),
+                    only_app: Some(app.map_or(OnlyApp::Current(None), OnlyApp::Named)),
                 };
                 drop(settings);
                 self.submit(wanted, Some(answer));
@@ -1169,9 +1305,11 @@ impl Ui {
     pub fn event(self: &Rc<Self>, event: Event) {
         match event {
             Event::Update(update) => self.update(update),
-            Event::Apps(open) => self.apps_found(open),
+            Event::Apps(open, current) => self.apps_found(open, current),
             Event::Idle => {
+                self.overlay.end_task();
                 self.worker.done();
+                self.worker.send(Request::ListApps);
                 self.position
                     .restore(&self.window, self.settings.borrow().place);
                 self.began.set(None);
@@ -1211,6 +1349,14 @@ impl Ui {
                 result,
             } => {
                 let step = words::describe(&line, target.as_deref());
+                self.pointing.set(
+                    self.overlay.persistent()
+                        && line.starts_with("move ")
+                        && matches!(&result, Ok(via) if via == "overlay"),
+                );
+                if line.starts_with("type ") || line.starts_with("press ") {
+                    self.overlay.hide_agent();
+                }
                 let text = match &result {
                     Ok(_) => step,
                     Err(e) => format!("{step}: {}", words::explain(e)),
@@ -1240,7 +1386,11 @@ impl Ui {
                 self.overlay.ink(ink);
             }
             Update::InTheWay { x, y } => self.position.step_aside(&self.window, (x, y)),
-            Update::Agent { x, y, until } => self.overlay.agent(x, y, until),
+            Update::Agent { x, y, until } => {
+                if self.worker.busy() && !self.over.get() {
+                    self.overlay.agent(x, y, until);
+                }
+            }
             Update::Error(text) => {
                 if words::stopped_by_user(&text) {
                     self.thread.say(&text);
@@ -1250,6 +1400,10 @@ impl Ui {
                 self.tell_caller(text);
             }
             Update::Finished { ok, summary } => {
+                self.overlay.end_task();
+                if !ok {
+                    self.pointing.set(false);
+                }
                 self.over.set(true);
                 self.close_question();
                 self.conversation.borrow_mut().end(ok, &summary);

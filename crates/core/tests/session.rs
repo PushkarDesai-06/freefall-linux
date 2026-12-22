@@ -243,6 +243,40 @@ fn the_brain_gets_a_frame_before_the_request() {
 }
 
 #[test]
+fn agent_pointer_is_reported_in_both_modes_but_only_drive_moves_the_mouse() {
+    for mode in [Mode::Background, Mode::Drive] {
+        let mut t = Test::started(mode, notes_only());
+        let backend = if mode == Mode::Drive {
+            "virtual-input"
+        } else {
+            "overlay"
+        };
+        assert_eq!(t.line("move 35 37"), Ok(backend.into()));
+        assert!(t.seen.iter().any(|e| matches!(e, Update::Agent { .. })));
+    }
+}
+
+#[test]
+fn an_off_center_click_keeps_the_requested_pixel_and_keys_do_not_point() {
+    let mut t = Test::started(Mode::Background, notes_only());
+    assert_eq!(t.line("press ctrl+f"), Ok("window-keys".into()));
+    assert!(!t.seen.iter().any(|v| matches!(v, Update::Agent { .. })));
+    assert_eq!(t.line("click 35 37 left"), Ok("ax-press".into()));
+    let points: Vec<_> = t
+        .seen
+        .iter()
+        .filter_map(|v| match v {
+            Update::Agent { x, y, .. } => Some((*x, *y)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        points,
+        [(100. + 35.5 * 600. / 1280., 100. + 37.5 * 400. / 800.)]
+    );
+}
+
+#[test]
 fn dry_run_and_guide_touch_nothing() {
     let mut t = Test::started(Mode::DryRun, screen());
     for line in [
@@ -924,6 +958,29 @@ fn a_numbered_button_is_named_with_its_hint() {
 }
 
 #[test]
+fn background_pointer_is_separate_and_invalidated_by_a_window_move() {
+    let mut t = Test::new(Mode::Background, notes_only());
+    t.session.ask("move to a point").unwrap();
+    let initial = t.sent();
+    let pointer = |events: &[(String, Value)]| {
+        events
+            .iter()
+            .find(|(key, _)| key == "client.state")
+            .unwrap()
+            .1["pointer"]
+            .clone()
+    };
+    assert_eq!(pointer(&initial), Value::Null);
+    t.send_line("move 35 37", None);
+    let position = pointer(&t.pump());
+    assert!(position["x"].is_number() && position["y"].is_number());
+    t.state.borrow_mut().windows[0].rect.x += 8.;
+    std::thread::sleep(320 * MS);
+    assert_eq!(pointer(&t.pump()), Value::Null);
+    assert!(t.log().is_empty());
+}
+
+#[test]
 fn an_unknown_pointer_is_not_the_corner() {
     let mut t = Test::new(Mode::Drive, screen());
     t.state.borrow_mut().lost_pointer = true;
@@ -1562,4 +1619,35 @@ fn a_window_put_back_never_joins_another_program_that_took_an_old_address() {
         2,
         "left where it landed, not beside Files"
     );
+}
+
+#[test]
+fn focused_window_scope_excludes_sibling_windows_in_one_browser_process() {
+    let scope = Scope::Window {
+        process: APP,
+        id: WindowId(1),
+        name: "Notes".into(),
+    };
+    let mut t = Test::new(Mode::Drive, scope.clone());
+    let other = window(3, 10, "Notes", Rect { x: 725.0, ..RECT });
+    assert!(!scope.allows(&other));
+    t.state.borrow_mut().windows.push(other);
+    t.session.ask("open a new tab").unwrap();
+    assert_eq!(t.state.borrow().captures, ["windows [1]"]);
+    t.sent();
+    assert_eq!(t.line("press ctrl+t"), Ok("virtual-input".into()));
+    t.state.borrow_mut().active = Some(WindowId(3));
+    assert_eq!(t.line("press ctrl+t"), err("off_target_window"));
+}
+
+#[test]
+fn losing_the_bound_window_does_not_fall_back_to_another_or_the_screen() {
+    let scope = Scope::Window {
+        process: APP,
+        id: WindowId(99),
+        name: "Notes".into(),
+    };
+    let mut t = Test::new(Mode::Drive, scope);
+    assert!(t.session.ask("read").is_err());
+    assert!(t.state.borrow().captures.is_empty());
 }

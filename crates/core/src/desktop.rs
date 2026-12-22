@@ -119,6 +119,8 @@ pub enum LetGo {
 pub struct Guard {
     /// Every key must go to this app.
     pub typing_in: Option<Process>,
+    /// Browsers may share a process across independent windows.
+    pub typing_window: Option<WindowId>,
     /// A button press or the wheel at this place must reach this.
     pub aimed_at: Option<(f64, f64, Spot)>,
     /// When it may not be let go, the pointer returns to where the button
@@ -140,6 +142,10 @@ pub trait Desktop {
     /// looking at what is under the pointer, so that the look is fresh.
     fn wait_for_turn(&mut self) -> Result<(), String> {
         Ok(())
+    }
+    /// Show the target before dispatch. False delegates to the session event stream.
+    fn indicate(&mut self, _x: f64, _y: f64, _window: Option<WindowId>) -> Result<bool, String> {
+        Ok(false)
     }
     fn spot(&mut self, x: f64, y: f64) -> Result<Spot, String>;
     /// Topmost first.

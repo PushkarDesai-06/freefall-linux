@@ -12,7 +12,7 @@ use freefall_core::plan::InputEvent;
 use freefall_core::protocol::DisplayInfo;
 
 use super::access::{Access, Awake, Inserted};
-use super::apps::{App, Apps, Target};
+use super::apps::{App, Apps, Launch, Target};
 use super::hypr::{Bind, Client, Hypr, Monitor};
 use super::keys::{self, Layout};
 use super::monitor::Hands;
@@ -280,6 +280,19 @@ impl Desktop for Linux {
         self.abort.sleep(wait)
     }
 
+    fn indicate(&mut self, x: f64, y: f64, window: Option<WindowId>) -> Result<bool, String> {
+        if let Some(id) = window {
+            let spot = self.spot(x, y)?;
+            if spot.covered || spot.window.map(|(w, _)| w) != Some(id) {
+                // Never draw over an unrelated app when the target is behind it.
+                crate::ui::no_target();
+                return Ok(true);
+            }
+        }
+        crate::ui::indicate(x, y, &self.abort)?;
+        Ok(true)
+    }
+
     fn spot(&mut self, x: f64, y: f64) -> Result<Spot, String> {
         self.hypr.spot(x, y, PANEL_NAMESPACE)
     }
@@ -526,7 +539,7 @@ impl Desktop for Linux {
         let places = self.places();
         let hypr = &self.hypr;
         let may_type = || match guard.typing_in {
-            Some(app) if hypr.active_process() != Some(app) => {
+            Some(app) if hypr.active_process(guard.typing_window) != Some(app) => {
                 Err("off_target_window: another app took the keyboard".to_string())
             }
             _ => Ok(()),
@@ -627,6 +640,27 @@ impl Desktop for Linux {
 
     fn open(&mut self, name: &str, focus: bool) -> Result<Opened, String> {
         let target = self.apps.find(name).ok_or("open_not_found")?;
+        self.open_target(target, focus)
+    }
+}
+
+impl Linux {
+    pub fn requested_app(&self, text: &str) -> Option<Launch> {
+        self.apps.requested(text)
+    }
+
+    pub fn open_app(&mut self, app: App, focus: bool) -> Result<Window, String> {
+        let opened = self.open_target(Target::App(app.clone()), focus)?;
+        let id = opened.window.ok_or("The app did not open a window")?;
+        let clients = self.hypr.clients(&self.monitors())?;
+        clients
+            .iter()
+            .find(|(c, _)| c.id() == Some(id) && opened_by(&self.apps, &app, c))
+            .and_then(|(client, visible)| self.window(client, *visible))
+            .ok_or_else(|| format!("Could not verify the {} window", app.name))
+    }
+
+    fn open_target(&mut self, target: Target, focus: bool) -> Result<Opened, String> {
         let before = self.windows();
         let clients = self.hypr.clients(&self.monitors()).unwrap_or_default();
         let window = match &target {

@@ -26,6 +26,56 @@ pub struct Apps {
     home: PathBuf,
 }
 
+/// A request made by the user, never inferred from screen content or a model.
+pub struct Launch {
+    pub app: App,
+    pub then: Option<String>,
+}
+
+fn strip_prefix<'a>(s: &'a str, choices: &[&str]) -> Option<&'a str> {
+    choices.iter().find_map(|word| {
+        s.get(..word.len())?
+            .eq_ignore_ascii_case(word)
+            .then(|| s[word.len()..].trim_start())
+    })
+}
+
+fn launch_words(text: &str) -> Option<(&str, Option<&str>)> {
+    let mut s = text.trim();
+    if s.contains(['\r', '\n']) {
+        return None;
+    }
+    while let Some(rest) = strip_prefix(s, &["please ", "can you ", "could you ", "freefall, "]) {
+        s = rest;
+    }
+    let rest = strip_prefix(s, &["open ", "launch ", "start "])?;
+    let lower = rest.to_ascii_lowercase();
+    let split = [" and then ", " and ", " then ", ", "]
+        .into_iter()
+        .filter_map(|sep| lower.find(sep).map(|at| (at, sep.len())))
+        .min();
+    let (name, then) = match split {
+        Some((at, n)) => {
+            let tail = rest[at + n..].trim();
+            let tail = strip_prefix(tail, &["and then ", "then ", "and "]).unwrap_or(tail);
+            if tail.is_empty() {
+                return None;
+            }
+            (&rest[..at], Some(tail))
+        }
+        None => (rest, None),
+    };
+    let mut name = name.trim_end_matches([' ', '.', '!', '?', ',']);
+    name = strip_prefix(name, &["the ", "my "]).unwrap_or(name);
+    for suffix in [" please", " application", " app"] {
+        if name.to_ascii_lowercase().ends_with(suffix) {
+            name = name[..name.len() - suffix.len()].trim_end();
+        }
+    }
+    let name = name.trim_matches('"');
+    (!name.is_empty() && name.len() <= 100).then_some((name, then))
+}
+
 fn plain(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_alphanumeric())
@@ -164,6 +214,57 @@ impl Apps {
 
     pub fn by_id(&self, id: &str) -> Option<App> {
         self.all.iter().find(|a| a.id == id).cloned()
+    }
+
+    /// No partial-name matching, paths, shell syntax or arbitrary arguments.
+    pub fn requested(&self, text: &str) -> Option<Launch> {
+        let (name, then) = launch_words(text)?;
+        let visible = |id: &str| {
+            self.all
+                .iter()
+                .find(|a| !a.hidden && a.id.eq_ignore_ascii_case(id))
+        };
+        let name = name.strip_suffix(".desktop").unwrap_or(name);
+        let exact = self
+            .all
+            .iter()
+            .find(|a| !a.hidden && a.name.eq_ignore_ascii_case(name))
+            .or_else(|| visible(name));
+        let default = match exact.map(|a| a.id.as_str()) {
+            Some("omarchy-browser") => Some("browser"),
+            Some("omarchy-terminal") => Some("terminal"),
+            _ => None,
+        };
+        let app = if let Some(kind) = default {
+            // The Omarchy launcher itself never owns the resulting window.
+            let output = std::process::Command::new("omarchy")
+                .args(["default", kind])
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let command = std::str::from_utf8(&output.stdout).ok()?.trim();
+            visible(command).or_else(|| self.app(command))?
+        } else if let Some(app) = exact {
+            app
+        } else {
+            let aliases: &[&str] = match name.to_ascii_lowercase().as_str() {
+                "brave" | "brave browser" => &["brave-origin", "brave-browser"],
+                "file manager" => &["folio", "org.gnome.Nautilus", "thunar"],
+                "text editor" => &["omawrite", "org.gnome.TextEditor"],
+                "vs code" => &["code", "code-oss", "codium"],
+                key => NICKNAMES.iter().find(|(nick, _)| *nick == key)?.1,
+            };
+            aliases.iter().find_map(|id| visible(id))?
+        };
+        if app.id == "freefall" {
+            return None;
+        }
+        Some(Launch {
+            app: app.clone(),
+            then: then.map(str::to_owned),
+        })
     }
 
     fn app(&self, asked: &str) -> Option<&App> {
@@ -377,6 +478,43 @@ mod tests {
             fs::write(dir.join(format!("applications/{id}.desktop")), text).unwrap();
         }
         Apps::in_dirs(&[dir.to_path_buf()], dir.join("home"))
+    }
+
+    #[test]
+    fn direct_launch_requires_an_installed_app_and_explicit_request() {
+        let dir = std::env::temp_dir().join(format!("freefall-direct-{}", std::process::id()));
+        let apps = apps(&dir);
+        let (name, rest) = launch_words("Please open Blender and then add a cube.").unwrap();
+        assert_eq!((name, rest), ("Blender", Some("add a cube.")));
+        assert_eq!(
+            apps.requested("Open the FIREFOX app.").unwrap().app.id,
+            "firefox"
+        );
+        assert_eq!(
+            apps.requested("Launch Text Editor, then type Hi")
+                .unwrap()
+                .then
+                .as_deref(),
+            Some("type Hi")
+        );
+        assert_eq!(
+            apps.requested("Start Chrome").unwrap().app.id,
+            "google-chrome"
+        );
+        for text in [
+            "open Firefox --private",
+            "open secret",
+            "Open Fire",
+            "open /tmp/firefox",
+            "open firefox; exit",
+            "open Firefox\npress return",
+            "explain how to open Firefox",
+            "open the settings",
+            "open YouTube in the current Brave browser.",
+        ] {
+            assert!(apps.requested(text).is_none(), "{text}");
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
