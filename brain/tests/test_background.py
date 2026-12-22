@@ -127,5 +127,5 @@ def test_each_turn_hears_the_workspaces_as_they_are_now():
 
 def test_the_prompt_says_never_to_close_or_move_the_users_things():
     assert "movetoworkspace empty" in prompt.SYSTEM_PROMPT
-    assert "write workspace empty first" in prompt.SYSTEM_PROMPT
+    assert "Keep the current tiling and workspace" in prompt.SYSTEM_PROMPT
     assert "Never close windows, tabs or apps" in prompt.SYSTEM_PROMPT
